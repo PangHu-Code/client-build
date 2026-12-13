@@ -468,8 +468,6 @@ jobs:
     if: ${{ github.event.inputs.platform == 'all' || contains(format(',{0},', github.event.inputs.platform), ',windows,') }}
     runs-on: windows-latest
     outputs:
-      file_name: ${{ steps.build.outputs.file_name }}
-      file_size: ${{ steps.build.outputs.file_size }}
       exe_file_name: ${{ steps.build_exe.outputs.file_name }}
       exe_file_size: ${{ steps.build_exe.outputs.file_size }}
     steps:
@@ -616,25 +614,6 @@ jobs:
             Write-Host "Copied $dll"
           }
 
-      - name: Create ZIP and get info
-        id: build
-        shell: pwsh
-        run: |
-          $appName = "${{ steps.brand.outputs.app_name }}"
-          $releaseDir = "build\windows\x64\runner\Release"
-          $FILE_NAME = "$appName-windows.zip"
-
-          Compress-Archive -Path "$releaseDir\*" -DestinationPath $FILE_NAME
-          $FILE_SIZE = (Get-Item $FILE_NAME).Length
-          echo "file_name=$FILE_NAME" >> $env:GITHUB_OUTPUT
-          echo "file_size=$FILE_SIZE" >> $env:GITHUB_OUTPUT
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: windows-build
-          path: ${{ steps.build.outputs.file_name }}
-
       - name: Download VC++ Redistributable
         shell: bash
         run: curl -fsSL --retry 3 -o vc_redist.x64.exe "https://aka.ms/vs/17/release/vc_redist.x64.exe"
@@ -663,6 +642,7 @@ jobs:
         with:
           name: windows-exe-build
           path: ${{ steps.build_exe.outputs.file_name }}
+          if-no-files-found: error
 
   build-android:
     if: ${{ github.event.inputs.platform == 'all' || contains(format(',{0},', github.event.inputs.platform), ',android,') }}
@@ -1075,8 +1055,6 @@ jobs:
           MACOS_INTEL_FILE_NAME: ${{ needs.build-macos-intel.outputs.file_name }}
           MACOS_INTEL_FILE_SIZE: ${{ needs.build-macos-intel.outputs.file_size }}
           WINDOWS_RESULT: ${{ needs.build-windows.result }}
-          WINDOWS_FILE_NAME: ${{ needs.build-windows.outputs.file_name }}
-          WINDOWS_FILE_SIZE: ${{ needs.build-windows.outputs.file_size }}
           WINDOWS_EXE_FILE_NAME: ${{ needs.build-windows.outputs.exe_file_name }}
           WINDOWS_EXE_FILE_SIZE: ${{ needs.build-windows.outputs.exe_file_size }}
           ANDROID_RESULT: ${{ needs.build-android.result }}
@@ -1150,29 +1128,9 @@ jobs:
             fi
           fi
 
-          # 检查 Windows ZIP
-          if should_build "windows"; then
-            if [ "$WINDOWS_RESULT" == "success" ] && [ -f "artifacts/windows-build/$WINDOWS_FILE_NAME" ]; then
-              # 本地化文件名：飞驰代理-windows.zip（用户下载体验优化）
-              DISPLAY_NAME="${{ github.event.inputs.brand_display_name }}"
-              LOCALIZED_ZIP="${DISPLAY_NAME}-windows.zip"
-              cp "artifacts/windows-build/$WINDOWS_FILE_NAME" "$LOCALIZED_ZIP"
-
-              FILE_KEY="$BUILD_ID/windows/$LOCALIZED_ZIP"
-              upload_to_r2 "$LOCALIZED_ZIP" "$FILE_KEY"
-              ARTIFACTS=$(echo "$ARTIFACTS" | jq --arg platform "windows-zip" --arg file_key "$FILE_KEY" --arg file_size "$WINDOWS_FILE_SIZE" \
-                '. + [{"platform": $platform, "file_key": $file_key, "file_size": ($file_size | tonumber)}]')
-              HAS_SUCCESS=true
-              rm -f "$LOCALIZED_ZIP"
-            else
-              ERROR_MESSAGE="${ERROR_MESSAGE}Windows 构建失败; "
-            fi
-          fi
-
           # 检查 Windows EXE
           if should_build "windows"; then
             if [ "$WINDOWS_RESULT" == "success" ] && [ -n "$WINDOWS_EXE_FILE_NAME" ] && [ -f "artifacts/windows-exe-build/$WINDOWS_EXE_FILE_NAME" ]; then
-              # 本地化文件名：飞驰代理-Setup.exe（用户下载体验优化）
               DISPLAY_NAME="${{ github.event.inputs.brand_display_name }}"
               LOCALIZED_EXE="${DISPLAY_NAME}-Setup.exe"
               cp "artifacts/windows-exe-build/$WINDOWS_EXE_FILE_NAME" "$LOCALIZED_EXE"

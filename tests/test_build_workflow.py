@@ -5,6 +5,7 @@ ANDROID_SDK_ROOT (or ANDROID_HOME), Java, openssl, and Python 3 on PATH.
 """
 
 import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
@@ -305,7 +306,72 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class BuildSelectionTests(unittest.TestCase):
+    def test_both_macos_jobs_use_the_same_system_selection(self):
+        jobs = WORKFLOW['jobs']
+        for system in ('android', 'macos', 'windows'):
+            condition = jobs['build-' + system]['if']
+            self.assertIn("github.event.inputs.platform == 'all'", condition)
+            self.assertIn("contains(format(',{0},', github.event.inputs.platform), '," + system + ",')", condition)
+        self.assertEqual(jobs['build-macos-intel']['if'], jobs['build-macos']['if'])
+        self.assertIn('always()', jobs['callback']['if'])
+
+    @unittest.skipUnless(shutil.which('jq'), 'jq is required for the callback script')
+    def test_uploads_and_callback_match_each_system_combination(self):
+        callback = step('callback', 'Upload to R2 and callback')
+        self.assertNotIn('windows-zip', str(callback))
+        script = callback['run'].replace('${{ github.event.inputs.brand_display_name }}', 'panghu')
+        mocks = '''
+aws() { echo "$4" >> uploads; }
+curl() { echo "${!#}" > callback.json; }
+'''
+        # Make all files available even for partial builds to catch unrequested uploads.
+        packages = [
+            ('android', 'ANDROID', 'android', 'android', 'panghu.apk'),
+            ('macos', 'MACOS', 'macos', 'macos-arm64', 'panghu-macOS-arm64.dmg'),
+            ('macos', 'MACOS_INTEL', 'macos-intel', 'macos-amd64', 'panghu-macOS-intel.dmg'),
+            ('windows', 'WINDOWS_EXE', 'windows-exe', 'windows-exe', 'panghu-Setup.exe'),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            env = dict(os.environ, BUILD_ID='panghu', R2_BUCKET='panghu', WEBHOOK_SECRET='panghu-test',
+                       ANDROID_RESULT='success', MACOS_RESULT='success', MACOS_INTEL_RESULT='success',
+                       WINDOWS_RESULT='success')
+            for _, prefix, folder, _, name in packages:
+                package = root / f'artifacts/{folder}-build' / ('panghu' + Path(name).suffix)
+                package.parent.mkdir(parents=True)
+                package.write_bytes(b'OK')
+                env[prefix + '_FILE_NAME'] = package.name
+                env[prefix + '_FILE_SIZE'] = '2'
+
+            for selection in ('android', 'macos', 'windows', 'android,macos', 'android,windows', 'macos,windows', 'all'):
+                with self.subTest(selection=selection):
+                    (root / 'uploads').write_text('')
+                    result = run_shell(mocks + script, root, dict(env, PLATFORM=selection))
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    expected = [
+                        {'platform': target, 'file_key': f'panghu/{folder}/{name}', 'file_size': 2}
+                        for system, _, folder, target, name in packages
+                        if selection == 'all' or system in selection.split(',')
+                    ]
+                    self.assertCountEqual((root / 'uploads').read_text().splitlines(),
+                                          ['s3://panghu/' + item['file_key'] for item in expected])
+                    payload = json.loads((root / 'callback.json').read_text())['client_payload']
+                    self.assertEqual(payload['status'], 'success')
+                    self.assertCountEqual(payload['artifacts'], expected)
+
+
 class WindowsFlutterSetupTests(unittest.TestCase):
+    def test_only_the_inno_installer_is_packaged_and_uploaded(self):
+        job = WORKFLOW['jobs']['build-windows']
+        self.assertEqual(set(job['outputs']), {'exe_file_name', 'exe_file_size'})
+        self.assertNotIn('Compress-Archive', str(job))
+        self.assertNotIn('windows.zip', str(job))
+        self.assertIn('build_inno_setup.dart', step('build-windows', 'Build Inno Setup EXE')['run'])
+        uploads = [s['with'] for s in job['steps'] if s.get('uses', '').startswith('actions/upload-artifact@')]
+        self.assertEqual([u['name'] for u in uploads], ['windows-exe-build'])
+        self.assertEqual(uploads[0]['path'], job['outputs']['exe_file_name'])
+
     def test_unzip_is_installed_before_flutter_setup(self):
         names = [s.get("name") for s in WORKFLOW["jobs"]["build-windows"]["steps"]]
         self.assertLess(names.index("Install unzip (Windows)"), names.index("Setup Flutter (Windows)"))
