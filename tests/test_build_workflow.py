@@ -303,3 +303,13 @@ class AndroidSigningTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WindowsFlutterSetupTests(unittest.TestCase):
+    def test_unzip_is_installed_before_flutter_setup(self):
+        names = [s.get("name") for s in WORKFLOW["jobs"]["build-windows"]["steps"]]
+        self.assertLess(names.index("Install unzip (Windows)"), names.index("Setup Flutter (Windows)"))
+        install = step("build-windows", "Install unzip (Windows)")
+        self.assertEqual(install["shell"], "pwsh")
+        self.assertIn("choco install unzip", install["run"])
+        self.assertTrue(install["run"].rstrip().endswith("exit 1"))

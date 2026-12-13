@@ -493,6 +493,19 @@ jobs:
           restore-keys: |
             cargo-windows-helper-${{ runner.os }}-
 
+      # flutter-action 缓存未命中时会在 Git Bash 里用 unzip 解压 SDK，windows-2025 镜像没有自带 unzip。
+      - name: Install unzip (Windows)
+        shell: pwsh
+        run: |
+          if (Get-Command unzip -ErrorAction SilentlyContinue) { exit 0 }
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            choco install unzip --no-progress -y
+            if ($LASTEXITCODE -eq 0) { exit 0 }
+            Write-Host "choco install unzip failed on attempt $attempt; retrying..."
+            Start-Sleep -Seconds ($attempt * 10)
+          }
+          exit 1
+
       - name: Setup Flutter (Windows)
         uses: subosito/flutter-action@v2
         with:
