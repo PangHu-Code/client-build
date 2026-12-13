@@ -313,3 +313,51 @@ class WindowsFlutterSetupTests(unittest.TestCase):
         self.assertEqual(install["shell"], "pwsh")
         self.assertIn("choco install unzip", install["run"])
         self.assertTrue(install["run"].rstrip().endswith("exit 1"))
+
+
+class MacOSNetworkRetryTests(unittest.TestCase):
+    def run_step(self, job, name, command, failures):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            env = dict(os.environ, PATH=f"{root}:{os.environ['PATH']}",
+                       ATTEMPTS=str(root / "attempts"), FAILURES=str(failures))
+            scripts = {
+                command: '''#!/bin/bash
+count=0
+if [ -f "$ATTEMPTS" ]; then count=$(cat "$ATTEMPTS"); fi
+count=$((count + 1))
+echo "$count" > "$ATTEMPTS"
+if [ "$count" -le "$FAILURES" ]; then
+  echo 'getaddrinfo ENOTFOUND' >&2
+  exit 1
+fi
+''',
+                "sleep": "#!/bin/bash\nexit 0\n",
+            }
+            for script_name, contents in scripts.items():
+                executable = root / script_name
+                executable.write_text(contents)
+                executable.chmod(0o755)
+            result = run_shell(step(job, name)["run"], root, env)
+            return result, int((root / "attempts").read_text())
+
+    def test_steps_retry_and_stop_after_persistent_failure(self):
+        cases = [("Install appdmg", "npm"), ("Install CocoaPods dependencies", "flutter")]
+        for job in ("build-macos", "build-macos-intel"):
+            for name, command in cases:
+                with self.subTest(job=job, step=name):
+                    result, attempts = self.run_step(job, name, command, 2)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual(attempts, 3)
+                    result, attempts = self.run_step(job, name, command, 10)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(attempts, 4)
+
+    def test_pods_are_installed_before_build(self):
+        for job in ("build-macos", "build-macos-intel"):
+            with self.subTest(job=job):
+                names = [s.get("name") for s in WORKFLOW["jobs"][job]["steps"]]
+                self.assertEqual(
+                    names.index("Install CocoaPods dependencies") + 1,
+                    names.index("Build macOS"),
+                )

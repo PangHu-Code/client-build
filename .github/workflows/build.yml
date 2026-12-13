@@ -180,11 +180,32 @@ jobs:
       - name: Install dependencies
         run: flutter pub get
 
+      # macOS runner 访问外网偶发 DNS 解析失败或超时；先单独安装 CocoaPods 依赖并重试，
+      # 后面的 flutter build 会复用已安装的 Pods，不再联网下载。
+      - name: Install CocoaPods dependencies
+        run: |
+          for attempt in 1 2 3; do
+            if flutter build macos --release --config-only --dart-define=APP_ENV=stable; then
+              exit 0
+            fi
+            echo "CocoaPods install failed on attempt ${attempt}; retrying..."
+            sleep $((attempt * 10))
+          done
+          flutter build macos --release --config-only --dart-define=APP_ENV=stable
+
       - name: Build macOS
         run: flutter build macos --release --dart-define=APP_ENV=stable
 
       - name: Install appdmg
-        run: npm install -g appdmg
+        run: |
+          for attempt in 1 2 3; do
+            if npm install -g appdmg; then
+              exit 0
+            fi
+            echo "npm install appdmg failed on attempt ${attempt}; retrying..."
+            sleep $((attempt * 10))
+          done
+          npm install -g appdmg
 
       - name: Create DMG and get info
         id: build
@@ -368,11 +389,32 @@ jobs:
       - name: Install dependencies
         run: flutter pub get
 
+      # macOS runner 访问外网偶发 DNS 解析失败或超时；先单独安装 CocoaPods 依赖并重试，
+      # 后面的 flutter build 会复用已安装的 Pods，不再联网下载。
+      - name: Install CocoaPods dependencies
+        run: |
+          for attempt in 1 2 3; do
+            if flutter build macos --release --config-only --dart-define=APP_ENV=stable; then
+              exit 0
+            fi
+            echo "CocoaPods install failed on attempt ${attempt}; retrying..."
+            sleep $((attempt * 10))
+          done
+          flutter build macos --release --config-only --dart-define=APP_ENV=stable
+
       - name: Build macOS
         run: flutter build macos --release --dart-define=APP_ENV=stable
 
       - name: Install appdmg
-        run: npm install -g appdmg
+        run: |
+          for attempt in 1 2 3; do
+            if npm install -g appdmg; then
+              exit 0
+            fi
+            echo "npm install appdmg failed on attempt ${attempt}; retrying..."
+            sleep $((attempt * 10))
+          done
+          npm install -g appdmg
 
       - name: Create DMG and get info
         id: build
