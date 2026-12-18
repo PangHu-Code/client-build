@@ -5,6 +5,7 @@ ANDROID_SDK_ROOT (or ANDROID_HOME), Java, openssl, and Python 3 on PATH.
 """
 
 import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
@@ -316,49 +317,101 @@ class BuildSelectionTests(unittest.TestCase):
         self.assertEqual(jobs['build-macos-intel']['if'], jobs['build-macos']['if'])
         self.assertIn('always()', jobs['callback']['if'])
 
-    @unittest.skipUnless(shutil.which('jq'), 'jq is required for the callback script')
-    def test_uploads_and_callback_match_each_system_combination(self):
-        callback = step('callback', 'Upload to R2 and callback')
-        self.assertNotIn('windows-zip', str(callback))
-        script = callback['run'].replace('${{ github.event.inputs.brand_display_name }}', 'panghu')
-        mocks = '''
-aws() { echo "$4" >> uploads; }
-curl() { echo "${!#}" > callback.json; }
-'''
-        # Make all files available even for partial builds to catch unrequested uploads.
-        packages = [
-            ('android', 'ANDROID', 'android', 'android', 'panghu.apk'),
-            ('macos', 'MACOS', 'macos', 'macos-arm64', 'panghu-macOS-arm64.dmg'),
-            ('macos', 'MACOS_INTEL', 'macos-intel', 'macos-amd64', 'panghu-macOS-intel.dmg'),
-            ('windows', 'WINDOWS_EXE', 'windows-exe', 'windows-exe', 'panghu-Setup.exe'),
-        ]
+    def test_download_includes_artifacts_from_the_same_run(self):
+        job = WORKFLOW['jobs']['callback']
+        self.assertEqual(job['permissions']['actions'], 'read')
+        download = step('callback', 'Download all artifacts')['with']
+        self.assertEqual(download['github-token'], '${{ github.token }}')
+        self.assertEqual(download['run-id'], '${{ github.run_id }}')
+
+    packages = [
+        ('android', 'panghu-android.apk', 'android', 'android', 'panghu.apk'),
+        ('macos', 'panghu-macos-arm64.dmg', 'macos', 'macos-arm64', 'panghu-macOS-arm64.dmg'),
+        ('macos', 'panghu-macos-intel.dmg', 'macos-intel', 'macos-amd64', 'panghu-macOS-intel.dmg'),
+        ('windows', 'panghu-windows-setup.exe', 'windows-exe', 'windows-exe', 'panghu-Setup.exe'),
+    ]
+
+    def run_callback(self, missing=None, **overrides):
+        if not shutil.which('jq'):
+            self.skipTest('jq is required for the callback script')
+        script = step('callback', 'Upload to R2 and callback')['run']
+        mocks = """
+aws() { echo "$4" >> uploads; [[ -z "${UPLOAD_ERROR:-}" ]]; }
+curl() {
+  printf '%s' "${!#}" > callback.json
+  for arg in "$@"; do
+    if [[ "$arg" == 'X-Hub-Signature-256: '* ]]; then printf '%s' "$arg" > signature; fi
+  done
+}
+"""
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             env = dict(os.environ, BUILD_ID='panghu', R2_BUCKET='panghu', WEBHOOK_SECRET='panghu-test',
-                       ANDROID_RESULT='success', MACOS_RESULT='success', MACOS_INTEL_RESULT='success',
-                       WINDOWS_RESULT='success')
-            for _, prefix, folder, _, name in packages:
-                package = root / f'artifacts/{folder}-build' / ('panghu' + Path(name).suffix)
+                       R2_ENDPOINT='https://panghu.example', CALLBACK_URL='https://panghu.example/github-webhook',
+                       GITHUB_RUN_ID='123', GITHUB_RUN_ATTEMPT='1', PLATFORM='all', DOWNLOAD_RESULT='success',
+                       APP_NAME='panghu', DISPLAY_NAME='panghu', ANDROID_RESULT='success', MACOS_RESULT='success',
+                       MACOS_INTEL_RESULT='success', WINDOWS_RESULT='success')
+            env.update(overrides)
+            # Even unselected packages exist, to catch accidental uploads.
+            for _, source, folder, target, _ in self.packages:
+                if target == missing:
+                    continue
+                package = root / f'artifacts/{folder}-build' / source
                 package.parent.mkdir(parents=True)
                 package.write_bytes(b'OK')
-                env[prefix + '_FILE_NAME'] = package.name
-                env[prefix + '_FILE_SIZE'] = '2'
+            (root / 'uploads').write_text('')
+            result = run_shell(mocks + script, root, env)
+            self.assertTrue((root / 'callback.json').exists(), result.stdout + result.stderr)
+            body = (root / 'callback.json').read_bytes()
+            sig = hmac.new(b'panghu-test', body, hashlib.sha256).hexdigest()
+            self.assertEqual((root / 'signature').read_text(), 'X-Hub-Signature-256: sha256=' + sig)
+            payload = json.loads(body)['client_payload']
+            self.assertEqual(payload['workflow_run_id'], '123')
+            self.assertEqual(payload['run_attempt'], int(env['GITHUB_RUN_ATTEMPT']))
+            return result.returncode, payload, (root / 'uploads').read_text().splitlines()
 
-            for selection in ('android', 'macos', 'windows', 'android,macos', 'android,windows', 'macos,windows', 'all'):
-                with self.subTest(selection=selection):
-                    (root / 'uploads').write_text('')
-                    result = run_shell(mocks + script, root, dict(env, PLATFORM=selection))
-                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                    expected = [
-                        {'platform': target, 'file_key': f'panghu/{folder}/{name}', 'file_size': 2}
-                        for system, _, folder, target, name in packages
-                        if selection == 'all' or system in selection.split(',')
-                    ]
-                    self.assertCountEqual((root / 'uploads').read_text().splitlines(),
-                                          ['s3://panghu/' + item['file_key'] for item in expected])
-                    payload = json.loads((root / 'callback.json').read_text())['client_payload']
-                    self.assertEqual(payload['status'], 'success')
-                    self.assertCountEqual(payload['artifacts'], expected)
+    def test_uploads_and_callback_match_each_system_combination(self):
+        for selection in ('android', 'macos', 'windows', 'android,macos', 'android,windows', 'macos,windows', 'all'):
+            with self.subTest(selection=selection):
+                code, payload, uploads = self.run_callback(PLATFORM=selection)
+                self.assertEqual(code, 0)
+                expected = [
+                    {'platform': target, 'file_key': f'panghu/{folder}/{name}', 'file_size': 2}
+                    for system, _, folder, target, name in self.packages
+                    if selection == 'all' or system in selection.split(',')
+                ]
+                self.assertCountEqual(uploads, ['s3://panghu/' + item['file_key'] for item in expected])
+                self.assertEqual(payload['status'], 'success')
+                self.assertCountEqual(payload['artifacts'], expected)
+
+    def test_abandoned_job_requests_verification_without_partial_upload(self):
+        for result in ('abandoned', 'cancelled', 'failure'):
+            code, payload, uploads = self.run_callback(MACOS_RESULT=result, DOWNLOAD_RESULT='skipped')
+            self.assertEqual(code, 0)
+            self.assertEqual(uploads, [])
+            self.assertEqual(payload['status'], 'failed')
+            self.assertIn(result, payload['error_message'])
+            self.assertIs(payload['check_runner'], True)
+            self.assertNotIn('artifacts', payload)
+
+    def test_retry_uses_previous_artifacts_without_previous_outputs(self):
+        code, payload, uploads = self.run_callback(GITHUB_RUN_ATTEMPT='2', MACOS_INTEL_RESULT='skipped',
+                                                   ANDROID_RESULT='', WINDOWS_RESULT='')
+        self.assertEqual(code, 0)
+        self.assertEqual(payload['status'], 'success')
+        self.assertEqual(len(uploads), 4)
+        self.assertCountEqual([item['platform'] for item in payload['artifacts']], [p[3] for p in self.packages])
+
+    def test_missing_file_or_transfer_error_is_not_a_runner_failure(self):
+        for args in [dict(missing='macos-amd64'), dict(UPLOAD_ERROR='1'), dict(DOWNLOAD_RESULT='failure')]:
+            with self.subTest(args=args):
+                code, payload, uploads = self.run_callback(GITHUB_RUN_ATTEMPT='2', **args)
+                self.assertNotEqual(code, 0)
+                self.assertEqual(payload['status'], 'failed')
+                self.assertIs(payload['check_runner'], False)
+                self.assertNotIn('artifacts', payload)
+                if 'UPLOAD_ERROR' not in args:
+                    self.assertEqual(uploads, [])
 
 
 class WindowsFlutterSetupTests(unittest.TestCase):
