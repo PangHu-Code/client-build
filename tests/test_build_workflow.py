@@ -24,8 +24,6 @@ WORKFLOW = yaml.safe_load(
 
 ANDROID_APKS = {
     'app-arm64-v8a-release.apk': ('', ['arm64-v8a']),
-    'app-armeabi-v7a-release.apk': ('-arm', ['armeabi-v7a']),
-    'app-x86_64-release.apk': ('-amd64', ['x86_64']),
     'app-release.apk': ('-universal', ['arm64-v8a', 'armeabi-v7a', 'x86_64']),
 }
 
@@ -371,7 +369,7 @@ class AndroidSigningTests(unittest.TestCase):
         self.assertIn("missing or invalid", result.stdout)
 
     def test_invalid_apk_stops_signing(self):
-        (self.apk.parent / 'app-x86_64-release.apk').write_bytes(b"invalid apk")
+        (self.apk.parent / 'app-release.apk').write_bytes(b"invalid apk")
         self.assertNotEqual(self.sign().returncode, 0)
 
     def test_existing_brand_certificate_is_reproducible(self):
@@ -412,7 +410,11 @@ class AndroidPackageTests(unittest.TestCase):
         return run_shell(step('build-android', 'Rename APK and get info')['run'], self.root, self.env)
 
     def test_only_arm64_uses_the_original_display_name(self):
-        self.assertIn('--split-per-abi', step('build-android', 'Build APK')['run'])
+        build = step('build-android', 'Build APK')
+        self.assertEqual(build['env']['ORG_GRADLE_PROJECT_concordApks'], 'true')
+        self.assertNotIn('--split-per-abi', build['run'])
+        for abi in ('armeabi-v7a', 'x86_64'):
+            (self.source / f'app-{abi}-release.apk').write_bytes(b'stale')
         expected = {self.name + suffix + '.apk': (self.source / filename).read_bytes()
                     for filename, (suffix, _) in ANDROID_APKS.items()}
         result = self.rename()
@@ -434,8 +436,18 @@ class AndroidPackageTests(unittest.TestCase):
         self.assertFalse(self.output.exists())
 
     def test_missing_core_prevents_delivery(self):
-        with zipfile.ZipFile(self.source / 'app-armeabi-v7a-release.apk', 'w') as archive:
-            archive.writestr('lib/armeabi-v7a/libflutter.so', 'panghu')
+        apk = self.source / 'app-release.apk'
+        with zipfile.ZipFile(apk) as archive:
+            files = {name: archive.read(name) for name in archive.namelist()}
+        del files['lib/armeabi-v7a/libconcord.so']
+        with zipfile.ZipFile(apk, 'w') as archive:
+            for name, data in files.items():
+                archive.writestr(name, data)
+        self.assertNotEqual(self.rename().returncode, 0)
+        self.assertFalse(self.output.exists())
+
+    def test_arm64_alone_is_not_a_universal_apk(self):
+        shutil.copy2(self.source / 'app-arm64-v8a-release.apk', self.source / 'app-release.apk')
         self.assertNotEqual(self.rename().returncode, 0)
         self.assertFalse(self.output.exists())
 
@@ -459,8 +471,6 @@ class BuildSelectionTests(unittest.TestCase):
 
     packages = [
         ('android', 'panghu.apk', 'android', 'android', 'panghu.apk'),
-        ('android', 'panghu-arm.apk', 'android', 'android-arm', 'panghu-arm.apk'),
-        ('android', 'panghu-amd64.apk', 'android', 'android-amd64', 'panghu-amd64.apk'),
         ('android', 'panghu-universal.apk', 'android', 'android-universal', 'panghu-universal.apk'),
         ('macos', 'panghu-macos-arm64.dmg', 'macos', 'macos-arm64', 'panghu-macOS-arm64.dmg'),
         ('macos', 'panghu-macos-intel.dmg', 'macos-intel', 'macos-amd64', 'panghu-macOS-intel.dmg'),
@@ -539,7 +549,7 @@ curl() {
     def test_android_keys_preserve_display_name_and_primary_link(self):
         code, payload, uploads = self.run_callback(PLATFORM='android', DISPLAY_NAME='panghu 中文')
         self.assertEqual(code, 0)
-        keys = [f'panghu/android/panghu 中文{suffix}.apk' for suffix in ('', '-arm', '-amd64', '-universal')]
+        keys = [f'panghu/android/panghu 中文{suffix}.apk' for suffix in ('', '-universal')]
         self.assertEqual(uploads, ['s3://panghu/' + key for key in keys])
         self.assertEqual([a['file_key'] for a in payload['artifacts']], keys)
         self.assertEqual(payload['artifacts'][0]['platform'], 'android')

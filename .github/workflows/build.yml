@@ -739,17 +739,18 @@ jobs:
 
       - name: Build APK
         env:
+          ORG_GRADLE_PROJECT_concordApks: 'true'
           ANDROID_NDK: ${{ steps.setup-ndk.outputs.ndk-path }}
           GRADLE_OPTS: "-Dorg.gradle.daemon=false -Dorg.gradle.workers.max=2 -Dorg.gradle.jvmargs=-Xmx4g"
         run: |
-          flutter build apk --release --no-pub --split-per-abi --dart-define=APP_ENV=stable
-          # 旧分支可能只产出三个分包，或为不同架构加上不同的 versionCode。不能交付不可互相升级的包。
+          flutter build apk --release --no-pub --dart-define=APP_ENV=stable
+          # 旧 client_ref 可能忽略分包配置，或给分包加上 versionCode 偏移。签名前直接拒绝。
           python3 - <<'PY'
           import json, pathlib
           metadata = pathlib.Path('build/app/outputs/apk/release/output-metadata.json')
           outputs = json.loads(metadata.read_text())['elements']
-          if len(outputs) != 4 or len({(o['versionCode'], o['versionName']) for o in outputs}) != 1:
-              raise SystemExit('::error::当前 client_ref 不支持同版本号的三个架构包和通用包，请同步 Android 分包配置。')
+          if len(outputs) != 2 or len({(o['versionCode'], o['versionName']) for o in outputs}) != 1:
+              raise SystemExit('::error::当前 client_ref 未生成同版本号的 ARM64 主包和通用包，请同步 Android 分包配置。')
           PY
 
       - name: Sign and verify APK
@@ -772,7 +773,7 @@ jobs:
 
           VERIFY_LOG="$(mktemp)"
           trap 'rm -f "$VERIFY_LOG"' EXIT
-          for name in app-arm64-v8a-release app-armeabi-v7a-release app-x86_64-release app-release; do
+          for name in app-arm64-v8a-release app-release; do
             APK="build/app/outputs/flutter-apk/$name.apk"
             SIGNED_APK="$RUNNER_TEMP/$name-signed.apk"
             if [[ ! -s "$APK" ]]; then
@@ -826,10 +827,9 @@ jobs:
           dest = pathlib.Path('build/android-dist')
           dest.mkdir()
           # 主包沿用原品牌文件名，不能将 Flutter 的 app-release.apk（通用包）当作主包。
-          suffixes = {'arm64-v8a': '', 'armeabi-v7a': '-arm', 'x86_64': '-amd64'}
-          for abi, suffix in [*suffixes.items(), (None, '-universal')]:
+          for abi, suffix in [('arm64-v8a', ''), (None, '-universal')]:
               apk = src / (f'app-{abi}-release.apk' if abi else 'app-release.apk')
-              expected = {abi} if abi else set(suffixes)
+              expected = {abi} if abi else {'arm64-v8a', 'armeabi-v7a', 'x86_64'}
               with zipfile.ZipFile(apk) as archive:
                   files = set(archive.namelist())
               actual = {f.split('/')[1] for f in files if f.startswith('lib/') and f.endswith('.so')}
@@ -922,9 +922,7 @@ jobs:
           package macos macos-amd64 "$MACOS_INTEL_RESULT" macos-intel "$APP_NAME-macos-intel.dmg" "$DISPLAY_NAME-macOS-intel.dmg"
           package windows windows-exe "$WINDOWS_RESULT" windows-exe "$APP_NAME-windows-setup.exe" "$DISPLAY_NAME-Setup.exe"
           package android android "$ANDROID_RESULT" android "$DISPLAY_NAME.apk" "$DISPLAY_NAME.apk"
-          for arch in arm amd64 universal; do
-            package android "android-$arch" "$ANDROID_RESULT" android "$DISPLAY_NAME-$arch.apk" "$DISPLAY_NAME-$arch.apk"
-          done
+          package android android-universal "$ANDROID_RESULT" android "$DISPLAY_NAME-universal.apk" "$DISPLAY_NAME-universal.apk"
 
           if [[ "$SOURCE_RESULT" != success && !( "$GITHUB_RUN_ATTEMPT" -gt 1 && ( -z "$SOURCE_RESULT" || "$SOURCE_RESULT" == skipped ) ) ]]; then
             error_message='无法确认 Concord 源码，请检查 client_ref 和私库访问权限。'
