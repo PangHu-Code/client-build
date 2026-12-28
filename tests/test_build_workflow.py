@@ -453,6 +453,19 @@ class AndroidPackageTests(unittest.TestCase):
 
 
 class BuildSelectionTests(unittest.TestCase):
+    def test_mac_jobs_use_separate_hosts_and_switch_only_the_host_on_retry(self):
+        for job, host, retry_host, arch in [
+            ('build-macos', 'macos-15', 'macos-15-intel', 'arm64'),
+            ('build-macos-intel', 'macos-15-intel', 'macos-15', 'x86_64'),
+        ]:
+            with self.subTest(job=job):
+                self.assertEqual(WORKFLOW['jobs'][job]['runs-on'],
+                                 "${{ github.run_attempt == '2' && '%s' || '%s' }}" % (retry_host, host))
+                self.assertIn(f'--arch {arch} --dmg', step(job, 'Build macOS')['run'])
+                cache = step(job, 'Cache Pub')['with']
+                for key in ('key', 'restore-keys'):
+                    self.assertIn('${{ runner.arch }}', cache[key])
+
     def test_both_macos_jobs_use_the_same_system_selection(self):
         jobs = WORKFLOW['jobs']
         for system in ('android', 'macos', 'windows'):

@@ -101,7 +101,8 @@ jobs:
   build-macos:
     needs: resolve-client
     if: ${{ github.event.inputs.platform == 'all' || contains(format(',{0},', github.event.inputs.platform), ',macos,') }}
-    runs-on: macos-15
+    # 首轮按目标架构分开排队；第一次补跑换另一种主机，后续回到原生主机。DMG 架构只由 --arch 决定。
+    runs-on: ${{ github.run_attempt == '2' && 'macos-15-intel' || 'macos-15' }}
     outputs:
       file_name: ${{ steps.build.outputs.file_name }}
       file_size: ${{ steps.build.outputs.file_size }}
@@ -141,9 +142,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.pub-cache
-          key: pub-${{ runner.os }}-${{ hashFiles('pubspec.yaml', 'pubspec.lock') }}
+          key: pub-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pubspec.yaml', 'pubspec.lock') }}
           restore-keys: |
-            pub-${{ runner.os }}-
+            pub-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Apply brand config
         env:
@@ -202,7 +203,7 @@ jobs:
   build-macos-intel:
     needs: resolve-client
     if: ${{ github.event.inputs.platform == 'all' || contains(format(',{0},', github.event.inputs.platform), ',macos,') }}
-    runs-on: macos-15
+    runs-on: ${{ github.run_attempt == '2' && 'macos-15' || 'macos-15-intel' }}
     outputs:
       file_name: ${{ steps.build.outputs.file_name }}
       file_size: ${{ steps.build.outputs.file_size }}
@@ -242,9 +243,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.pub-cache
-          key: pub-${{ runner.os }}-${{ hashFiles('pubspec.yaml', 'pubspec.lock') }}
+          key: pub-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pubspec.yaml', 'pubspec.lock') }}
           restore-keys: |
-            pub-${{ runner.os }}-
+            pub-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Apply brand config
         env:
