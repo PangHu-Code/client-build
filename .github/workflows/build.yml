@@ -46,100 +46,90 @@ on:
         required: false
         type: string
 
+permissions:
+  contents: read
+  actions: read
+
 jobs:
+  # 一个 run 只解析一次私库分支；单独补跑平台时仍从该 run 读取同一份 revision。
+  resolve-client:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: PangHu-Code/client
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          ref: ${{ github.event.inputs.client_ref || 'main' }}
+          persist-credentials: false
+          sparse-checkout: |
+            scripts
+            android/core/jni
+            macos/ConcordTun
+            windows/concord
+            test/core
+      - name: Validate Concord source
+        env:
+          APP_NAME: ${{ github.event.inputs.brand_app_name }}
+          DISPLAY_NAME: ${{ github.event.inputs.brand_display_name }}
+          PLATFORM: ${{ github.event.inputs.platform }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re
+          app, display, platforms = (os.environ[k] for k in ('APP_NAME', 'DISPLAY_NAME', 'PLATFORM'))
+          if not re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]*', app) or app.lower() in ('concord', 'concord-tun', 'enableloopback'):
+              raise SystemExit('::error::无效的应用名称或与内核文件重名')
+          if (not display or display != display.strip() or display.startswith('.') or display.endswith('.') or
+                  display.lower() in ('concord', 'concord-tun') or re.search(r"[^\w .-]", display)):
+              raise SystemExit('::error::无效的显示名称或与内核文件重名')
+          if platforms != 'all' and not set(platforms.split(',')) <= {'macos', 'windows', 'android'}:
+              raise SystemExit('::error::无效的构建平台')
+          PY
+          for script in scripts/build_concord_macos.py scripts/concord/{release,windows,android}.py \
+            scripts/concord/ensure_inno.ps1 android/core/jni/Cargo.lock macos/ConcordTun/launcher.c \
+            windows/concord/{CMakeLists.txt,launcher.cpp} test/core/concord_installed_test.dart; do
+            test -s "$script" || { echo "::error::当前 client_ref 缺少 Concord 构建文件：$script"; exit 1; }
+          done
+          git rev-parse HEAD > "$RUNNER_TEMP/revision"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: concord-source
+          path: ${{ runner.temp }}/revision
+          overwrite: true
+          if-no-files-found: error
+
   build-macos:
+    needs: resolve-client
     if: ${{ github.event.inputs.platform == 'all' || contains(format(',{0},', github.event.inputs.platform), ',macos,') }}
     runs-on: macos-15
     outputs:
       file_name: ${{ steps.build.outputs.file_name }}
       file_size: ${{ steps.build.outputs.file_size }}
     steps:
+      - name: Read source revision
+        uses: actions/download-artifact@v4
+        with:
+          name: concord-source
+          path: ${{ runner.temp }}/source
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
+      - name: Require pinned commit
+        shell: bash
+        id: source
+        run: |
+          sha=$(cat "$RUNNER_TEMP/source/revision")
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
       - name: Checkout private repo
         uses: actions/checkout@v5
         with:
           repository: PangHu-Code/client
           token: ${{ secrets.PRIVATE_REPO_TOKEN }}
-          ref: ${{ github.event.inputs.client_ref || 'main' }}
-          submodules: recursive
-
-      - name: Use published yaml_writer package
+          ref: ${{ steps.source.outputs.sha }}
+          persist-credentials: false
+      - name: Checkout tray plugin
         shell: bash
-        run: |
-          if grep -q "github.com/chen08209/yaml_writer" pubspec.yaml; then
-            perl -0pi -e "s#  yaml_writer:\r?\n    git:\r?\n      url: [\"']?https://github\.com/chen08209/yaml_writer[\"']?\r?\n      ref: [\"']?master[\"']?#  yaml_writer: ^2.1.0#g" pubspec.yaml
-            if grep -q "github.com/chen08209/yaml_writer" pubspec.yaml; then
-              echo "Failed to replace yaml_writer git dependency"
-              exit 1
-            fi
-            rm -f pubspec.lock
-          fi
-
-      - name: Setup Go
-        uses: actions/setup-go@v6
-        with:
-          go-version: '1.24.0'
-          cache-dependency-path: core/go.sum
-
-      - name: Setup Rust
-        id: setup_rust
-        continue-on-error: true
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Retry Rust setup after network failure
-        if: steps.setup_rust.outcome == 'failure'
-        shell: bash
-        run: |
-          # rustup 的下载重试不覆盖所有 DNS/连接错误，重试完整安装命令。
-          for attempt in 1 2 3; do
-            echo "Retrying Rust setup in $((attempt * 10)) seconds (${attempt}/3)..."
-            sleep $((attempt * 10))
-            if rustup toolchain install stable --profile minimal --no-self-update; then
-              rustup default stable
-              echo "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}" >> "$GITHUB_ENV"
-              echo "CARGO_TERM_COLOR=${CARGO_TERM_COLOR:-always}" >> "$GITHUB_ENV"
-              rustc +stable --version
-              cargo +stable --version
-              exit 0
-            fi
-          done
-          echo "::error::Rust toolchain installation failed after all retries"
-          exit 1
-
-      - name: Configure Cargo
-        shell: bash
-        run: |
-          mkdir -p ~/.cargo
-          cat > ~/.cargo/config.toml <<'EOF'
-          [registries.crates-io]
-          protocol = "sparse"
-
-          [net]
-          retry = 5
-          git-fetch-with-cli = true
-          EOF
-
-      - name: Cache Cargo
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: cargo-macos-rust-api-${{ runner.os }}-${{ hashFiles('plugins/rust_api/rust/Cargo.lock') }}
-          restore-keys: |
-            cargo-macos-rust-api-${{ runner.os }}-
-
-      - name: Fetch Rust dependencies
-        shell: bash
-        run: |
-          cd plugins/rust_api/rust
-          for attempt in 1 2 3; do
-            if cargo fetch --locked; then
-              exit 0
-            fi
-            echo "cargo fetch failed on attempt ${attempt}; retrying..."
-            sleep $((attempt * 10))
-          done
-          cargo fetch --locked
+        run: git submodule update --init -- plugins/tray_manager
 
       - name: Setup Flutter (macOS arm64)
         uses: subosito/flutter-action@v2
@@ -155,19 +145,6 @@ jobs:
           restore-keys: |
             pub-${{ runner.os }}-
 
-      - name: Set brand variables
-        id: brand
-        run: |
-          echo "app_name=${{ github.event.inputs.brand_app_name }}" >> $GITHUB_OUTPUT
-          echo "display_name=${{ github.event.inputs.brand_display_name }}" >> $GITHUB_OUTPUT
-          echo "package_id=${{ github.event.inputs.brand_package_id }}" >> $GITHUB_OUTPUT
-
-      - name: Build Core (macOS arm64)
-        run: |
-          cd core
-          mkdir -p ../libclash/macos
-          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -ldflags="-w -s" -tags="with_gvisor" -o ../libclash/macos/${{ steps.brand.outputs.app_name }}Core
-
       - name: Apply brand config
         env:
           BRAND_APP_NAME: ${{ github.event.inputs.brand_app_name }}
@@ -178,7 +155,18 @@ jobs:
         run: dart scripts/apply_brand.dart
 
       - name: Install dependencies
-        run: flutter pub get
+        run: flutter pub get --enforce-lockfile
+
+      - name: Install appdmg
+        run: |
+          for attempt in 1 2 3; do
+            if npm install -g appdmg; then
+              exit 0
+            fi
+            echo "npm install appdmg failed on attempt ${attempt}; retrying..."
+            sleep $((attempt * 10))
+          done
+          npm install -g appdmg
 
       # macOS runner 访问外网偶发 DNS 解析失败或超时；先单独安装 CocoaPods 依赖并重试，
       # 后面的 flutter build 会复用已安装的 Pods，不再联网下载。
@@ -194,167 +182,60 @@ jobs:
           flutter build macos --release --config-only --dart-define=APP_ENV=stable
 
       - name: Build macOS
-        run: flutter build macos --release --dart-define=APP_ENV=stable
-
-      - name: Install appdmg
-        run: |
-          for attempt in 1 2 3; do
-            if npm install -g appdmg; then
-              exit 0
-            fi
-            echo "npm install appdmg failed on attempt ${attempt}; retrying..."
-            sleep $((attempt * 10))
-          done
-          npm install -g appdmg
-
-      - name: Create DMG and get info
         id: build
+        env:
+          APP_NAME: ${{ github.event.inputs.brand_app_name }}
         run: |
-          cd build/macos/Build/Products/Release
-          APP_NAME="${{ steps.brand.outputs.app_name }}"
-          APP_BUNDLE="$(find . -maxdepth 1 -type d -name '*.app' -print -quit)"
-          if [ -z "$APP_BUNDLE" ]; then
-            echo "No macOS app bundle found"
-            exit 1
-          fi
-          DISPLAY_NAME="$(basename "$APP_BUNDLE" .app)"
-
-          # 对 .app 进行深度 Ad-hoc 签名，确保注入的 Core 与主程序签名一致，防止 M 芯片提示“已损坏”
-          codesign --force --deep --sign - "$DISPLAY_NAME.app"
-
-          # 创建 DMG 配置文件
-          cat > dmg_config.json <<EOF
-          {
-            "title": "Install $DISPLAY_NAME",
-            "icon": "$GITHUB_WORKSPACE/macos/Runner/Assets.xcassets/AppIcon.appiconset/app_icon_512.png",
-            "background": "$GITHUB_WORKSPACE/macos/packaging/dmg/background.png",
-            "window": {
-              "size": {
-                "width": 660,
-                "height": 400
-              }
-            },
-            "contents": [
-              { "x": 180, "y": 170, "type": "file", "path": "$DISPLAY_NAME.app" },
-              { "x": 480, "y": 170, "type": "link", "path": "/Applications" }
-            ]
-          }
-          EOF
-
-          # 生成 DMG
           FILE_NAME="${APP_NAME}-macos-arm64.dmg"
-          appdmg dmg_config.json "$FILE_NAME"
-
-          FILE_SIZE=$(stat -f%z "$FILE_NAME")
-          echo "file_name=$FILE_NAME" >> $GITHUB_OUTPUT
-          echo "file_size=$FILE_SIZE" >> $GITHUB_OUTPUT
+          python3 scripts/build_concord_macos.py --arch arm64 --dmg "dist/$FILE_NAME"
+          echo "file_name=$FILE_NAME" >> "$GITHUB_OUTPUT"
+          echo "file_size=$(stat -f%z "dist/$FILE_NAME")" >> "$GITHUB_OUTPUT"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: macos-build
-          path: build/macos/Build/Products/Release/${{ steps.build.outputs.file_name }}
+          name: concord-${{ steps.source.outputs.sha }}-macos-build
+          overwrite: true
+          path: dist/${{ steps.build.outputs.file_name }}
           if-no-files-found: error
 
   build-macos-intel:
+    needs: resolve-client
     if: ${{ github.event.inputs.platform == 'all' || contains(format(',{0},', github.event.inputs.platform), ',macos,') }}
-    runs-on: macos-15-intel
+    runs-on: macos-15
     outputs:
       file_name: ${{ steps.build.outputs.file_name }}
       file_size: ${{ steps.build.outputs.file_size }}
     steps:
+      - name: Read source revision
+        uses: actions/download-artifact@v4
+        with:
+          name: concord-source
+          path: ${{ runner.temp }}/source
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
+      - name: Require pinned commit
+        shell: bash
+        id: source
+        run: |
+          sha=$(cat "$RUNNER_TEMP/source/revision")
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
       - name: Checkout private repo
         uses: actions/checkout@v5
         with:
           repository: PangHu-Code/client
           token: ${{ secrets.PRIVATE_REPO_TOKEN }}
-          ref: ${{ github.event.inputs.client_ref || 'main' }}
-          submodules: recursive
-
-      - name: Use published yaml_writer package
+          ref: ${{ steps.source.outputs.sha }}
+          persist-credentials: false
+      - name: Checkout tray plugin
         shell: bash
-        run: |
-          if grep -q "github.com/chen08209/yaml_writer" pubspec.yaml; then
-            perl -0pi -e "s#  yaml_writer:\r?\n    git:\r?\n      url: [\"']?https://github\.com/chen08209/yaml_writer[\"']?\r?\n      ref: [\"']?master[\"']?#  yaml_writer: ^2.1.0#g" pubspec.yaml
-            if grep -q "github.com/chen08209/yaml_writer" pubspec.yaml; then
-              echo "Failed to replace yaml_writer git dependency"
-              exit 1
-            fi
-            rm -f pubspec.lock
-          fi
-
-      - name: Setup Go
-        uses: actions/setup-go@v6
-        with:
-          go-version: '1.24.0'
-          cache-dependency-path: core/go.sum
-
-      - name: Setup Rust
-        id: setup_rust
-        continue-on-error: true
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Retry Rust setup after network failure
-        if: steps.setup_rust.outcome == 'failure'
-        shell: bash
-        run: |
-          # rustup 的下载重试不覆盖所有 DNS/连接错误，重试完整安装命令。
-          for attempt in 1 2 3; do
-            echo "Retrying Rust setup in $((attempt * 10)) seconds (${attempt}/3)..."
-            sleep $((attempt * 10))
-            if rustup toolchain install stable --profile minimal --no-self-update; then
-              rustup default stable
-              echo "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}" >> "$GITHUB_ENV"
-              echo "CARGO_TERM_COLOR=${CARGO_TERM_COLOR:-always}" >> "$GITHUB_ENV"
-              rustc +stable --version
-              cargo +stable --version
-              exit 0
-            fi
-          done
-          echo "::error::Rust toolchain installation failed after all retries"
-          exit 1
-
-      - name: Configure Cargo
-        shell: bash
-        run: |
-          mkdir -p ~/.cargo
-          cat > ~/.cargo/config.toml <<'EOF'
-          [registries.crates-io]
-          protocol = "sparse"
-
-          [net]
-          retry = 5
-          git-fetch-with-cli = true
-          EOF
-
-      - name: Cache Cargo
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: cargo-macos-rust-api-${{ runner.os }}-${{ hashFiles('plugins/rust_api/rust/Cargo.lock') }}
-          restore-keys: |
-            cargo-macos-rust-api-${{ runner.os }}-
-
-      - name: Fetch Rust dependencies
-        shell: bash
-        run: |
-          cd plugins/rust_api/rust
-          for attempt in 1 2 3; do
-            if cargo fetch --locked; then
-              exit 0
-            fi
-            echo "cargo fetch failed on attempt ${attempt}; retrying..."
-            sleep $((attempt * 10))
-          done
-          cargo fetch --locked
+        run: git submodule update --init -- plugins/tray_manager
 
       - name: Setup Flutter (macOS x86_64)
         uses: subosito/flutter-action@v2
         with:
           flutter-version: '3.44.0'
-          architecture: x64
           cache: true
 
       - name: Cache Pub
@@ -365,19 +246,6 @@ jobs:
           restore-keys: |
             pub-${{ runner.os }}-
 
-      - name: Set brand variables
-        id: brand
-        run: |
-          echo "app_name=${{ github.event.inputs.brand_app_name }}" >> $GITHUB_OUTPUT
-          echo "display_name=${{ github.event.inputs.brand_display_name }}" >> $GITHUB_OUTPUT
-          echo "package_id=${{ github.event.inputs.brand_package_id }}" >> $GITHUB_OUTPUT
-
-      - name: Build Core (macOS amd64)
-        run: |
-          cd core
-          mkdir -p ../libclash/macos
-          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -ldflags="-w -s" -tags="with_gvisor" -o ../libclash/macos/${{ steps.brand.outputs.app_name }}Core
-
       - name: Apply brand config
         env:
           BRAND_APP_NAME: ${{ github.event.inputs.brand_app_name }}
@@ -388,7 +256,18 @@ jobs:
         run: dart scripts/apply_brand.dart
 
       - name: Install dependencies
-        run: flutter pub get
+        run: flutter pub get --enforce-lockfile
+
+      - name: Install appdmg
+        run: |
+          for attempt in 1 2 3; do
+            if npm install -g appdmg; then
+              exit 0
+            fi
+            echo "npm install appdmg failed on attempt ${attempt}; retrying..."
+            sleep $((attempt * 10))
+          done
+          npm install -g appdmg
 
       # macOS runner 访问外网偶发 DNS 解析失败或超时；先单独安装 CocoaPods 依赖并重试，
       # 后面的 flutter build 会复用已安装的 Pods，不再联网下载。
@@ -404,138 +283,56 @@ jobs:
           flutter build macos --release --config-only --dart-define=APP_ENV=stable
 
       - name: Build macOS
-        run: flutter build macos --release --dart-define=APP_ENV=stable
-
-      - name: Install appdmg
-        run: |
-          for attempt in 1 2 3; do
-            if npm install -g appdmg; then
-              exit 0
-            fi
-            echo "npm install appdmg failed on attempt ${attempt}; retrying..."
-            sleep $((attempt * 10))
-          done
-          npm install -g appdmg
-
-      - name: Create DMG and get info
         id: build
+        env:
+          APP_NAME: ${{ github.event.inputs.brand_app_name }}
         run: |
-          cd build/macos/Build/Products/Release
-          APP_NAME="${{ steps.brand.outputs.app_name }}"
-          APP_BUNDLE="$(find . -maxdepth 1 -type d -name '*.app' -print -quit)"
-          if [ -z "$APP_BUNDLE" ]; then
-            echo "No macOS app bundle found"
-            exit 1
-          fi
-          DISPLAY_NAME="$(basename "$APP_BUNDLE" .app)"
-
-          # 对 .app 进行深度 Ad-hoc 签名，确保注入的 Core 与主程序签名一致
-          codesign --force --deep --sign - "$DISPLAY_NAME.app"
-
-          # 创建 DMG 配置文件
-          cat > dmg_config.json <<EOF
-          {
-            "title": "Install $DISPLAY_NAME",
-            "icon": "$GITHUB_WORKSPACE/macos/Runner/Assets.xcassets/AppIcon.appiconset/app_icon_512.png",
-            "background": "$GITHUB_WORKSPACE/macos/packaging/dmg/background.png",
-            "window": {
-              "size": {
-                "width": 660,
-                "height": 400
-              }
-            },
-            "contents": [
-              { "x": 180, "y": 170, "type": "file", "path": "$DISPLAY_NAME.app" },
-              { "x": 480, "y": 170, "type": "link", "path": "/Applications" }
-            ]
-          }
-          EOF
-
-          # 生成 DMG
           FILE_NAME="${APP_NAME}-macos-intel.dmg"
-          appdmg dmg_config.json "$FILE_NAME"
-
-          FILE_SIZE=$(stat -f%z "$FILE_NAME")
-          echo "file_name=$FILE_NAME" >> $GITHUB_OUTPUT
-          echo "file_size=$FILE_SIZE" >> $GITHUB_OUTPUT
+          python3 scripts/build_concord_macos.py --arch x86_64 --dmg "dist/$FILE_NAME"
+          echo "file_name=$FILE_NAME" >> "$GITHUB_OUTPUT"
+          echo "file_size=$(stat -f%z "dist/$FILE_NAME")" >> "$GITHUB_OUTPUT"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: macos-intel-build
-          path: build/macos/Build/Products/Release/${{ steps.build.outputs.file_name }}
+          name: concord-${{ steps.source.outputs.sha }}-macos-intel-build
+          overwrite: true
+          path: dist/${{ steps.build.outputs.file_name }}
           if-no-files-found: error
 
   build-windows:
+    needs: resolve-client
     if: ${{ github.event.inputs.platform == 'all' || contains(format(',{0},', github.event.inputs.platform), ',windows,') }}
     runs-on: windows-latest
     outputs:
       exe_file_name: ${{ steps.build_exe.outputs.file_name }}
       exe_file_size: ${{ steps.build_exe.outputs.file_size }}
     steps:
+      - name: Read source revision
+        uses: actions/download-artifact@v4
+        with:
+          name: concord-source
+          path: ${{ runner.temp }}/source
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
+      - name: Require pinned commit
+        shell: pwsh
+        id: source
+        run: |
+          $sha = (Get-Content -Raw (Join-Path $env:RUNNER_TEMP 'source/revision')).Trim()
+          if ($sha -cnotmatch '^[0-9a-f]{40}$') { throw 'Invalid client revision' }
+          "sha=$sha" >> $env:GITHUB_OUTPUT
       - name: Checkout private repo
         uses: actions/checkout@v5
         with:
           repository: PangHu-Code/client
           token: ${{ secrets.PRIVATE_REPO_TOKEN }}
-          ref: ${{ github.event.inputs.client_ref || 'main' }}
-          submodules: recursive
-
-      - name: Use published yaml_writer package
+          ref: ${{ steps.source.outputs.sha }}
+          persist-credentials: false
+      - name: Checkout tray plugin
         shell: bash
-        run: |
-          if grep -q "github.com/chen08209/yaml_writer" pubspec.yaml; then
-            perl -0pi -e "s#  yaml_writer:\r?\n    git:\r?\n      url: [\"']?https://github\.com/chen08209/yaml_writer[\"']?\r?\n      ref: [\"']?master[\"']?#  yaml_writer: ^2.1.0#g" pubspec.yaml
-            if grep -q "github.com/chen08209/yaml_writer" pubspec.yaml; then
-              echo "Failed to replace yaml_writer git dependency"
-              exit 1
-            fi
-            rm -f pubspec.lock
-          fi
+        run: git submodule update --init -- plugins/tray_manager
 
-      - name: Setup Go
-        uses: actions/setup-go@v6
-        with:
-          go-version: '1.24.0'
-          cache-dependency-path: core/go.sum
-
-      - name: Setup Rust
-        id: setup_rust
-        continue-on-error: true
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Retry Rust setup after network failure
-        if: steps.setup_rust.outcome == 'failure'
-        shell: bash
-        run: |
-          # rustup 的下载重试不覆盖所有 DNS/连接错误，重试完整安装命令。
-          for attempt in 1 2 3; do
-            echo "Retrying Rust setup in $((attempt * 10)) seconds (${attempt}/3)..."
-            sleep $((attempt * 10))
-            if rustup toolchain install stable --profile minimal --no-self-update; then
-              rustup default stable
-              echo "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}" >> "$GITHUB_ENV"
-              echo "CARGO_TERM_COLOR=${CARGO_TERM_COLOR:-always}" >> "$GITHUB_ENV"
-              rustc +stable --version
-              cargo +stable --version
-              exit 0
-            fi
-          done
-          echo "::error::Rust toolchain installation failed after all retries"
-          exit 1
-
-      - name: Cache Cargo
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            services/helper/target
-          key: cargo-windows-helper-${{ runner.os }}-${{ hashFiles('services/helper/Cargo.lock') }}
-          restore-keys: |
-            cargo-windows-helper-${{ runner.os }}-
-
-      # flutter-action 缓存未命中时会在 Git Bash 里用 unzip 解压 SDK，windows-2025 镜像没有自带 unzip。
       - name: Install unzip (Windows)
         shell: pwsh
         run: |
@@ -554,14 +351,6 @@ jobs:
           flutter-version: '3.44.0'
           cache: true
 
-      - name: Set brand variables
-        id: brand
-        shell: bash
-        run: |
-          echo "app_name=${{ github.event.inputs.brand_app_name }}" >> $GITHUB_OUTPUT
-          echo "display_name=${{ github.event.inputs.brand_display_name }}" >> $GITHUB_OUTPUT
-          echo "package_id=${{ github.event.inputs.brand_package_id }}" >> $GITHUB_OUTPUT
-
       - name: Apply brand config
         env:
           BRAND_APP_NAME: ${{ github.event.inputs.brand_app_name }}
@@ -572,29 +361,14 @@ jobs:
         run: dart scripts/apply_brand.dart
 
       - name: Install dependencies
-        run: flutter pub get
+        run: flutter pub get --enforce-lockfile
 
-      - name: Fetch Rust dependencies
-        shell: bash
-        run: |
-          cd services/helper
-          cargo fetch --locked
-
-      # v0.8.93: buildkit 预编译 Go core + Rust helper，写 core_sha256.json
-      # apply_brand 已生成 build_config.yaml（品牌化 core/helper 名）；
-      # helper 的 SERVICE_NAME 由 buildkit rust_builder 注入（= helper_name）。
-      - name: Build Core + Helper (buildkit)
-        id: helper
+      - name: Prepare Inno Setup 6
         shell: pwsh
-        run: |
-          & "plugins/setup/buildkit/run_build_tool.cmd" windows
-          if ($LASTEXITCODE -ne 0) { throw "build_tool windows failed: $LASTEXITCODE" }
-          $sha = (Get-Content core_sha256.json -Raw | ConvertFrom-Json).CORE_SHA256
-          Write-Host "Core SHA256: $sha"
-          "core_sha256=$sha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+        run: ./scripts/concord/ensure_inno.ps1
 
       - name: Build Windows
-        run: flutter build windows --release --dart-define=APP_ENV=stable --dart-define=CORE_SHA256=${{ steps.helper.outputs.core_sha256 }}
+        run: python scripts/concord/windows.py --env stable
 
       - name: Copy VC++ Runtime DLLs
         shell: pwsh
@@ -623,33 +397,40 @@ jobs:
       - name: Build Inno Setup EXE
         id: build_exe
         shell: bash
+        env:
+          APP_NAME: ${{ github.event.inputs.brand_app_name }}
+          DISPLAY_NAME: ${{ github.event.inputs.brand_display_name }}
         run: |
-          # 从 pubspec.yaml 读取版本号
-          VERSION=$(grep '^version:' pubspec.yaml | awk '{print $2}' | cut -d'+' -f1)
-
-          dart scripts/build_inno_setup.dart \
-            --source-dir "build\\windows\\x64\\runner\\Release" \
-            --app-version "$VERSION" \
-            --display-name "${{ steps.brand.outputs.display_name }}"
-
-          APP_NAME="${{ steps.brand.outputs.app_name }}"
+          VERSION=$(grep '^version:' pubspec.yaml | awk '{print $2}' | cut -d'+' -f1 | tr -d '\r')
           FILE_NAME="${APP_NAME}-windows-setup.exe"
-          mv "windows/packaging/exe/${APP_NAME}.exe" "$FILE_NAME"
-          FILE_SIZE=$(stat -c%s "$FILE_NAME" 2>/dev/null || powershell -c "(Get-Item '$FILE_NAME').Length")
-          echo "file_name=$FILE_NAME" >> $GITHUB_OUTPUT
-          echo "file_size=$FILE_SIZE" >> $GITHUB_OUTPUT
+          dart scripts/build_inno_setup.dart --source-dir build/windows/x64/runner/Release \
+            --app-version "$VERSION" --display-name "$DISPLAY_NAME" --output "$FILE_NAME"
+          test -s "$FILE_NAME"
+          echo "file_name=$FILE_NAME" >> "$GITHUB_OUTPUT"
+          echo "file_size=$(stat -c%s "$FILE_NAME")" >> "$GITHUB_OUTPUT"
+
+      - name: Verify installed Windows package
+        shell: pwsh
+        env:
+          INSTALLER: ${{ steps.build_exe.outputs.file_name }}
+        run: |
+          $setup = Start-Process -FilePath (Resolve-Path $env:INSTALLER).Path -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-' -PassThru -Wait
+          if ($setup.ExitCode -ne 0) { throw "Installer failed: $($setup.ExitCode)" }
+          python scripts/concord/windows.py --check-installed
 
       - name: Upload EXE artifact
         uses: actions/upload-artifact@v4
         with:
-          name: windows-exe-build
+          name: concord-${{ steps.source.outputs.sha }}-windows-exe-build
+          overwrite: true
           path: ${{ steps.build_exe.outputs.file_name }}
           if-no-files-found: error
 
   build-android:
+    needs: resolve-client
     if: ${{ github.event.inputs.platform == 'all' || contains(format(',{0},', github.event.inputs.platform), ',android,') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 180
     outputs:
       file_name: ${{ steps.build.outputs.file_name }}
       file_size: ${{ steps.build.outputs.file_size }}
@@ -665,37 +446,47 @@ jobs:
           docker-images: true
           swap-storage: true
 
+      - name: Read source revision
+        uses: actions/download-artifact@v4
+        with:
+          name: concord-source
+          path: ${{ runner.temp }}/source
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
+      - name: Require pinned commit
+        shell: bash
+        id: source
+        run: |
+          sha=$(cat "$RUNNER_TEMP/source/revision")
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
       - name: Checkout private repo
         uses: actions/checkout@v5
         with:
           repository: PangHu-Code/client
           token: ${{ secrets.PRIVATE_REPO_TOKEN }}
-          ref: ${{ github.event.inputs.client_ref || 'main' }}
-          submodules: recursive
-
-      - name: Use published yaml_writer package
+          ref: ${{ steps.source.outputs.sha }}
+          persist-credentials: false
+      - name: Checkout tray plugin
         shell: bash
+        run: git submodule update --init -- plugins/tray_manager
+
+      - name: Install native build tools
         run: |
-          if grep -q "github.com/chen08209/yaml_writer" pubspec.yaml; then
-            perl -0pi -e "s#  yaml_writer:\r?\n    git:\r?\n      url: [\"']?https://github\.com/chen08209/yaml_writer[\"']?\r?\n      ref: [\"']?master[\"']?#  yaml_writer: ^2.1.0#g" pubspec.yaml
-            if grep -q "github.com/chen08209/yaml_writer" pubspec.yaml; then
-              echo "Failed to replace yaml_writer git dependency"
-              exit 1
-            fi
-            rm -f pubspec.lock
-          fi
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y cmake ninja-build clang libclang-dev
 
       - name: Setup Go
         uses: actions/setup-go@v6
         with:
-          go-version: '1.24.0'
-          cache-dependency-path: core/go.sum
+          go-version: '1.27.3'
+          cache: false
 
       - name: Setup Java
         uses: actions/setup-java@v4
         with:
           distribution: 'zulu'
-          java-version: '17'
+          java-version: '21'
 
       - name: Setup Android NDK
         uses: nttld/setup-ndk@v1
@@ -708,7 +499,10 @@ jobs:
       - name: Setup Rust
         id: setup_rust
         continue-on-error: true
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.100.0'
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
 
       - name: Retry Rust setup after network failure
         if: steps.setup_rust.outcome == 'failure'
@@ -718,12 +512,12 @@ jobs:
           for attempt in 1 2 3; do
             echo "Retrying Rust setup in $((attempt * 10)) seconds (${attempt}/3)..."
             sleep $((attempt * 10))
-            if rustup toolchain install stable --profile minimal --no-self-update; then
-              rustup default stable
+            if rustup toolchain install 1.100.0 --target aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android --profile minimal --no-self-update; then
+              rustup default 1.100.0
               echo "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}" >> "$GITHUB_ENV"
               echo "CARGO_TERM_COLOR=${CARGO_TERM_COLOR:-always}" >> "$GITHUB_ENV"
-              rustc +stable --version
-              cargo +stable --version
+              rustc +1.100.0 --version
+              cargo +1.100.0 --version
               exit 0
             fi
           done
@@ -754,28 +548,12 @@ jobs:
           restore-keys: |
             gradle-${{ runner.os }}-
 
-      - name: Set brand variables
-        id: brand
-        run: |
-          echo "app_name=${{ github.event.inputs.brand_app_name }}" >> $GITHUB_OUTPUT
-          echo "display_name=${{ github.event.inputs.brand_display_name }}" >> $GITHUB_OUTPUT
-          echo "package_id=${{ github.event.inputs.brand_package_id }}" >> $GITHUB_OUTPUT
-
-      - name: Build Core (Android arm64-v8a)
+      - name: Build Concord for Android
         env:
-          ANDROID_NDK: ${{ steps.setup-ndk.outputs.ndk-path }}
-        run: |
-          cd core
-          mkdir -p ../libclash/android/arm64-v8a
-          TOOLCHAIN=$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64
-          CC=$TOOLCHAIN/bin/aarch64-linux-android21-clang
-          CGO_ENABLED=1 GOOS=android GOARCH=arm64 CC=$CC \
-            go build -ldflags="-w -s" -tags="with_gvisor" -buildmode=c-shared \
-            -o ../libclash/android/arm64-v8a/libclash.so
-          mkdir -p ../libclash/android/includes/arm64-v8a
-          cp ../libclash/android/arm64-v8a/libclash.h ../libclash/android/includes/arm64-v8a/ 2>/dev/null || true
-          cp bride.h ../libclash/android/includes/arm64-v8a/ 2>/dev/null || true
-          rm -f ../libclash/android/arm64-v8a/*.h 2>/dev/null || true
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          CARGO_NET_RETRY: '5'
+          CARGO_BUILD_JOBS: '2'
+        run: python3 scripts/concord/android.py
 
       - name: Apply brand config
         env:
@@ -955,15 +733,22 @@ jobs:
           echo "keyPassword=panghu123456" >> android/local.properties
 
       - name: Install dependencies
-        run: flutter pub get
+        run: flutter pub get --enforce-lockfile
 
       - name: Build APK
         env:
           ANDROID_NDK: ${{ steps.setup-ndk.outputs.ndk-path }}
           GRADLE_OPTS: "-Dorg.gradle.daemon=false -Dorg.gradle.workers.max=2 -Dorg.gradle.jvmargs=-Xmx4g"
         run: |
-          ls -la libclash/android/arm64-v8a/
-          flutter build apk --release --dart-define=APP_ENV=stable
+          flutter build apk --release --no-pub --split-per-abi --dart-define=APP_ENV=stable
+          # 旧分支可能只产出三个分包，或为不同架构加上不同的 versionCode。不能交付不可互相升级的包。
+          python3 - <<'PY'
+          import json, pathlib
+          metadata = pathlib.Path('build/app/outputs/apk/release/output-metadata.json')
+          outputs = json.loads(metadata.read_text())['elements']
+          if len(outputs) != 4 or len({(o['versionCode'], o['versionName']) for o in outputs}) != 1:
+              raise SystemExit('::error::当前 client_ref 不支持同版本号的三个架构包和通用包，请同步 Android 分包配置。')
+          PY
 
       - name: Sign and verify APK
         shell: bash
@@ -983,55 +768,92 @@ jobs:
             exit 1
           fi
 
-          APK="build/app/outputs/flutter-apk/app-release.apk"
-          SIGNED_APK="$RUNNER_TEMP/app-release-signed.apk"
-          # 使用本次生成的同一品牌证书补齐签名，兼容旧 client_ref 的 Gradle 配置。
-          "$APKSIGNER" sign \
-            --ks android/app/keystore.jks --ks-type PKCS12 \
-            --ks-key-alias release \
-            --ks-pass env:SIGNING_PASSWORD --key-pass env:SIGNING_PASSWORD \
-            --v1-signing-enabled true --v2-signing-enabled true \
-            --v3-signing-enabled true --v4-signing-enabled false \
-            --out "$SIGNED_APK" "$APK"
-
           VERIFY_LOG="$(mktemp)"
           trap 'rm -f "$VERIFY_LOG"' EXIT
-          # minSdk >= 24 时默认验签会跳过 V1；这里只调整校验范围，不修改 APK 的最低系统版本。
-          "$APKSIGNER" verify --verbose --print-certs --min-sdk-version 23 "$SIGNED_APK" | tee "$VERIFY_LOG"
-          for scheme in v1 v2 v3; do
-            if ! grep -Eq "^Verified using ${scheme} scheme .*: true$" "$VERIFY_LOG"; then
-              echo "::error::APK is missing a valid ${scheme} signature"
+          for name in app-arm64-v8a-release app-armeabi-v7a-release app-x86_64-release app-release; do
+            APK="build/app/outputs/flutter-apk/$name.apk"
+            SIGNED_APK="$RUNNER_TEMP/$name-signed.apk"
+            if [[ ! -s "$APK" ]]; then
+              echo "::error::Missing APK: $APK"
               exit 1
             fi
+            echo "Signing and verifying $name.apk"
+            # 使用本次生成的同一品牌证书补齐签名，兼容旧 client_ref 的 Gradle 配置。
+            "$APKSIGNER" sign \
+              --ks android/app/keystore.jks --ks-type PKCS12 \
+              --ks-key-alias release \
+              --ks-pass env:SIGNING_PASSWORD --key-pass env:SIGNING_PASSWORD \
+              --v1-signing-enabled true --v2-signing-enabled true \
+              --v3-signing-enabled true --v4-signing-enabled false \
+              --out "$SIGNED_APK" "$APK"
+
+            # minSdk >= 24 时默认验签会跳过 V1；这里只调整校验范围，不修改 APK 的最低系统版本。
+            "$APKSIGNER" verify --verbose --print-certs --min-sdk-version 23 "$SIGNED_APK" | tee "$VERIFY_LOG"
+            for scheme in v1 v2 v3; do
+              if ! grep -Eq "^Verified using ${scheme} scheme .*: true$" "$VERIFY_LOG"; then
+                echo "::error::APK is missing a valid ${scheme} signature"
+                exit 1
+              fi
+            done
+            # 兼容旧版 Signer #1 和新版 V3.0 Signer: 等标签；所有签名证书必须属于当前品牌。
+            ACTUAL_CERT_SHA256="$(sed -nE 's/^(Signer #[0-9]+|V[0-9]+(\.[0-9]+)* Signer):? certificate SHA-256 digest: ([a-fA-F0-9]{64})$/\3/p' "$VERIFY_LOG" | tr '[:upper:]' '[:lower:]' | sort -u)"
+            if [ "$ACTUAL_CERT_SHA256" != "$EXPECTED_CERT_SHA256" ] \
+              || ! grep -Fxq "Number of signers: 1" "$VERIFY_LOG"; then
+              echo "::error::APK signing certificate does not match this brand's keystore"
+              exit 1
+            fi
+            mv "$SIGNED_APK" "$APK"
           done
-          # 兼容旧版 Signer #1 和新版 V3.0 Signer: 等标签；所有签名证书必须属于当前品牌。
-          ACTUAL_CERT_SHA256="$(sed -nE 's/^(Signer #[0-9]+|V[0-9]+(\.[0-9]+)* Signer):? certificate SHA-256 digest: ([a-fA-F0-9]{64})$/\3/p' "$VERIFY_LOG" | tr '[:upper:]' '[:lower:]' | sort -u)"
-          if [ "$ACTUAL_CERT_SHA256" != "$EXPECTED_CERT_SHA256" ] \
-            || ! grep -Fxq "Number of signers: 1" "$VERIFY_LOG"; then
-            echo "::error::APK signing certificate does not match this brand's keystore"
-            exit 1
-          fi
-          mv "$SIGNED_APK" "$APK"
+
+      - name: Check signed Concord libraries
+        env:
+          BRAND_PACKAGE_ID: ${{ github.event.inputs.brand_package_id }}
+        run: python3 scripts/concord/android.py --check-apks
 
       - name: Rename APK and get info
         id: build
+        env:
+          DISPLAY_NAME: ${{ github.event.inputs.brand_display_name }}
         run: |
-          FILE_NAME="${{ steps.brand.outputs.app_name }}-android.apk"
-          mv build/app/outputs/flutter-apk/app-release.apk "$FILE_NAME"
-          FILE_SIZE=$(stat -c%s "$FILE_NAME")
-          echo "file_name=$FILE_NAME" >> $GITHUB_OUTPUT
-          echo "file_size=$FILE_SIZE" >> $GITHUB_OUTPUT
+          python3 - <<'PY'
+          import os, pathlib, zipfile
+          name = os.environ['DISPLAY_NAME']
+          if not name or any(c in name for c in '/\\\r\n') or name.startswith('.'):
+              raise SystemExit('::error::Invalid Android display name')
+          src = pathlib.Path('build/app/outputs/flutter-apk')
+          dest = pathlib.Path('build/android-dist')
+          dest.mkdir()
+          # 主包沿用原品牌文件名，不能将 Flutter 的 app-release.apk（通用包）当作主包。
+          suffixes = {'arm64-v8a': '', 'armeabi-v7a': '-arm', 'x86_64': '-amd64'}
+          for abi, suffix in [*suffixes.items(), (None, '-universal')]:
+              apk = src / (f'app-{abi}-release.apk' if abi else 'app-release.apk')
+              expected = {abi} if abi else set(suffixes)
+              with zipfile.ZipFile(apk) as archive:
+                  files = set(archive.namelist())
+              actual = {f.split('/')[1] for f in files if f.startswith('lib/') and f.endswith('.so')}
+              required = {f'lib/{arch}/{lib}.so' for arch in expected
+                          for lib in ('libapp', 'libflutter', 'libconcord', 'libconcord_tsnet', 'libcore_jni')}
+              legacy = any(f.endswith(('/libclash.so', '/libcore.so')) for f in files)
+              if legacy or actual != expected or not required.issubset(files):
+                  raise SystemExit(f'::error::{apk.name} 架构不匹配或缺少原生库：{actual}，预期 {expected}')
+              apk.rename(dest / f'{name}{suffix}.apk')
+          main = dest / f'{name}.apk'
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+              print(f'file_name={main.name}', file=out)
+              print(f'file_size={main.stat().st_size}', file=out)
+          PY
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: android-build
-          path: ${{ steps.build.outputs.file_name }}
+          name: concord-${{ steps.source.outputs.sha }}-android-build
+          overwrite: true
+          path: build/android-dist/*.apk
           if-no-files-found: error
 
   # 汇总并回调（仅当 Bot 触发时执行）
   callback:
-    needs: [build-macos, build-macos-intel, build-windows, build-android]
+    needs: [resolve-client, build-macos, build-macos-intel, build-windows, build-android]
     permissions:
       actions: read
     # 即使部分平台跳过或失败也要执行回调
@@ -1046,6 +868,7 @@ jobs:
         continue-on-error: true
         with:
           path: artifacts
+          pattern: concord-*
           github-token: ${{ github.token }}
           run-id: ${{ github.run_id }}
 
@@ -1059,6 +882,7 @@ jobs:
           PLATFORM: ${{ github.event.inputs.platform }}
           APP_NAME: ${{ github.event.inputs.brand_app_name }}
           DISPLAY_NAME: ${{ github.event.inputs.brand_display_name }}
+          SOURCE_RESULT: ${{ needs.resolve-client.result }}
           DOWNLOAD_RESULT: ${{ steps.download.outcome }}
           MACOS_RESULT: ${{ needs.build-macos.result }}
           MACOS_INTEL_RESULT: ${{ needs.build-macos-intel.result }}
@@ -1074,6 +898,10 @@ jobs:
           error_message=''
           check_runner=false
           declare -a files=() keys=() targets=()
+          revision=''
+          if [[ -f artifacts/concord-source/revision ]]; then
+            revision=$(cat artifacts/concord-source/revision)
+          fi
 
           # 先核对所有选中平台。任一任务未完成时，保留 Actions 产物，暂不上传或交付残缺的包。
           package() {
@@ -1085,19 +913,27 @@ jobs:
               check_runner=true
             fi
             targets+=("$target")
-            files+=("artifacts/${folder}-build/$source")
+            files+=("artifacts/concord-${revision}-${folder}-build/$source")
             keys+=("$BUILD_ID/$folder/$filename")
           }
           package macos macos-arm64 "$MACOS_RESULT" macos "$APP_NAME-macos-arm64.dmg" "$DISPLAY_NAME-macOS-arm64.dmg"
           package macos macos-amd64 "$MACOS_INTEL_RESULT" macos-intel "$APP_NAME-macos-intel.dmg" "$DISPLAY_NAME-macOS-intel.dmg"
           package windows windows-exe "$WINDOWS_RESULT" windows-exe "$APP_NAME-windows-setup.exe" "$DISPLAY_NAME-Setup.exe"
-          package android android "$ANDROID_RESULT" android "$APP_NAME-android.apk" "$DISPLAY_NAME.apk"
+          package android android "$ANDROID_RESULT" android "$DISPLAY_NAME.apk" "$DISPLAY_NAME.apk"
+          for arch in arm amd64 universal; do
+            package android "android-$arch" "$ANDROID_RESULT" android "$DISPLAY_NAME-$arch.apk" "$DISPLAY_NAME-$arch.apk"
+          done
 
-          if [[ ${#files[@]} == 0 ]]; then
+          if [[ "$SOURCE_RESULT" != success && !( "$GITHUB_RUN_ATTEMPT" -gt 1 && ( -z "$SOURCE_RESULT" || "$SOURCE_RESULT" == skipped ) ) ]]; then
+            error_message='无法确认 Concord 源码，请检查 client_ref 和私库访问权限。'
+            check_runner=false
+          elif [[ ${#files[@]} == 0 ]]; then
             error_message='没有选择有效的打包平台。'
           elif [[ -z "$error_message" ]]; then
             if [[ "$DOWNLOAD_RESULT" != success ]]; then
               error_message='下载构建产物失败。'
+            elif [[ ! "$revision" =~ ^[0-9a-f]{40}$ ]]; then
+              error_message='构建版本标记缺失或无效。'
             fi
             for i in "${!files[@]}"; do
               if [[ ! -f "${files[i]}" || ! -s "${files[i]}" ]]; then

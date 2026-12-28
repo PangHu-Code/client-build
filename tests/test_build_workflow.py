@@ -22,6 +22,13 @@ WORKFLOW = yaml.safe_load(
     (Path(__file__).resolve().parents[1] / ".github/workflows/build.yml").read_text()
 )
 
+ANDROID_APKS = {
+    'app-arm64-v8a-release.apk': ('', ['arm64-v8a']),
+    'app-armeabi-v7a-release.apk': ('-arm', ['armeabi-v7a']),
+    'app-x86_64-release.apk': ('-amd64', ['x86_64']),
+    'app-release.apk': ('-universal', ['arm64-v8a', 'armeabi-v7a', 'x86_64']),
+}
+
 
 def step(job, name):
     return next(s for s in WORKFLOW["jobs"][job]["steps"] if s.get("name") == name)
@@ -63,7 +70,7 @@ fi
                 executable.write_text(contents)
                 executable.chmod(0o755)
             result = run_shell(
-                step("build-macos-intel", "Retry Rust setup after network failure")["run"],
+                step("build-android", "Retry Rust setup after network failure")["run"],
                 root, env,
             )
             return result, int((root / "attempts").read_text()), (
@@ -82,17 +89,86 @@ fi
         self.assertEqual(attempts, 3)
         self.assertEqual(exports, "")
 
-    def test_all_platforms_gate_retry_on_setup_failure(self):
-        expected = step("build-macos-intel", "Retry Rust setup after network failure")["run"]
-        for job in ("build-macos", "build-macos-intel", "build-windows", "build-android"):
-            with self.subTest(job=job):
-                setup = step(job, "Setup Rust")
-                retry = step(job, "Retry Rust setup after network failure")
-                self.assertTrue(setup["continue-on-error"])
-                self.assertEqual(setup["id"], "setup_rust")
-                self.assertEqual(retry["if"], "steps.setup_rust.outcome == 'failure'")
-                self.assertFalse(retry.get("continue-on-error", False))
-                self.assertEqual(retry["run"], expected)
+    def test_android_only_installs_the_pinned_toolchain_and_three_targets(self):
+        job = 'build-android'
+        setup = step(job, 'Setup Rust')
+        retry = step(job, 'Retry Rust setup after network failure')
+        self.assertTrue(setup['continue-on-error'])
+        self.assertEqual(setup['id'], 'setup_rust')
+        self.assertEqual(retry['if'], "steps.setup_rust.outcome == 'failure'")
+        self.assertFalse(retry.get('continue-on-error', False))
+        self.assertEqual(setup['with']['toolchain'], '1.100.0')
+        self.assertEqual(setup['with']['targets'], 'aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android')
+        self.assertIn(setup['with']['toolchain'], retry['run'])
+        self.assertIn(setup['with']['targets'], retry['run'])
+        self.assertEqual(step(job, 'Setup Go')['with']['go-version'], '1.27.3')
+        self.assertEqual(step(job, 'Setup Java')['with']['java-version'], '21')
+
+
+class ConcordWorkflowTests(unittest.TestCase):
+    def test_bot_source_branch_and_callback_are_not_hardcoded(self):
+        # PyYAML 1.1 may parse the workflow's `on` key as True.
+        inputs = WORKFLOW.get('on', WORKFLOW.get(True))['workflow_dispatch']['inputs']
+        self.assertEqual(inputs['client_ref']['default'], 'main')
+        checkout = WORKFLOW['jobs']['resolve-client']['steps'][0]['with']
+        self.assertEqual(checkout['ref'], "${{ github.event.inputs.client_ref || 'main' }}")
+        for key in ('build_id', 'callback_url'):
+            self.assertFalse(inputs[key]['required'])
+            self.assertFalse(inputs[key].get('default'))
+        self.assertEqual(WORKFLOW['jobs']['callback']['if'],
+                         "${{ always() && github.event.inputs.build_id != '' && github.event.inputs.callback_url != '' }}")
+
+    def test_platforms_require_same_revision_and_never_build_legacy_core(self):
+        self.assertEqual(WORKFLOW['permissions']['actions'], 'read')
+        builds = {
+            'build-macos': 'scripts/build_concord_macos.py --arch arm64 --dmg',
+            'build-macos-intel': 'scripts/build_concord_macos.py --arch x86_64 --dmg',
+            'build-windows': 'scripts/concord/windows.py --env stable',
+            'build-android': 'scripts/concord/android.py',
+        }
+        for name, command in builds.items():
+            with self.subTest(job=name):
+                job = WORKFLOW['jobs'][name]
+                self.assertEqual(job['needs'], 'resolve-client')
+                self.assertEqual(step(name, 'Read source revision')['with']['name'], 'concord-source')
+                self.assertEqual(step(name, 'Checkout private repo')['with']['ref'], '${{ steps.source.outputs.sha }}')
+                self.assertIn(command, str(job))
+                for legacy in ['go build', 'buildkit', 'CORE_SHA256', 'submodules: recursive', 'codesign --force']:
+                    self.assertNotIn(legacy, str(job))
+                if name != 'build-android':
+                    self.assertNotIn('Setup Rust', str(job))
+                    self.assertNotIn('Setup Go', str(job))
+                upload, = [s['with'] for s in job['steps'] if 'upload-artifact@' in s.get('uses', '')]
+                self.assertTrue(upload['name'].startswith('concord-${{ steps.source.outputs.sha }}-'))
+                self.assertTrue(upload['overwrite'])
+                self.assertEqual(upload['if-no-files-found'], 'error')
+
+    def test_old_source_or_invalid_input_stops_before_build(self):
+        script = step('resolve-client', 'Validate Concord source')['run']
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            env = dict(os.environ, APP_NAME='panghu', DISPLAY_NAME='panghu 中文', PLATFORM='all', RUNNER_TEMP=d)
+            self.assertNotEqual(run_shell(script, root, env).returncode, 0)
+            sparse = WORKFLOW['jobs']['resolve-client']['steps'][0]['with']['sparse-checkout'].splitlines()
+            for filename in ['scripts/build_concord_macos.py', 'scripts/concord/android.py',
+                             'scripts/concord/windows.py', 'scripts/concord/release.py',
+                             'scripts/concord/ensure_inno.ps1', 'android/core/jni/Cargo.lock',
+                             'macos/ConcordTun/launcher.c', 'windows/concord/CMakeLists.txt',
+                             'windows/concord/launcher.cpp', 'test/core/concord_installed_test.dart']:
+                self.assertTrue(any(filename.startswith(d + '/') for d in sparse), filename)
+                path = root / filename
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text('panghu')
+            for values in [dict(APP_NAME='Concord'), dict(APP_NAME='concord-tun'), dict(PLATFORM='linux'),
+                           dict(DISPLAY_NAME='../panghu'), dict(DISPLAY_NAME='Concord'),
+                           dict(DISPLAY_NAME='CONCORD-TUN'), dict(DISPLAY_NAME='panghu.')]:
+                invalid = run_shell(script, root, dict(env, **values))
+                self.assertNotEqual(invalid.returncode, 0)
+                self.assertIn('::error::无效', invalid.stdout + invalid.stderr)
+            # Only the commit id is shared with the runners, never a checkout or credentials.
+            result = run_shell('git() { echo ' + 'a'*40 + '; }\n' + script, root, env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((root / 'revision').read_text().strip(), 'a'*40)
 
 
 class AndroidSigningOutputTests(unittest.TestCase):
@@ -102,9 +178,10 @@ class AndroidSigningOutputTests(unittest.TestCase):
         """Exercise the workflow against old/new apksigner output formats."""
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            apk = root / "build/app/outputs/flutter-apk/app-release.apk"
+            apk = root / "build/app/outputs/flutter-apk/app-arm64-v8a-release.apk"
             apk.parent.mkdir(parents=True)
-            apk.write_bytes(b"original APK")
+            for filename in ANDROID_APKS:
+                (apk.parent / filename).write_bytes(b"original APK")
             log = root / "verify-output"
             log.write_text("\n".join([
                 "Verifies",
@@ -145,6 +222,9 @@ esac
                        EXPECTED_CERT_SHA256=self.fingerprint,
                        VERIFY_OUTPUT=str(log), VERIFY_EXIT=str(verify_exit))
             result = run_shell(step("build-android", "Sign and verify APK")["run"], root, env)
+            if result.returncode == 0:
+                for filename in ANDROID_APKS:
+                    self.assertEqual((apk.parent / filename).read_bytes(), b"signed APK")
             return result, apk.read_bytes()
 
     def test_accepts_legacy_and_versioned_signer_labels(self):
@@ -237,9 +317,10 @@ class AndroidSigningTests(unittest.TestCase):
                        cwd=cls.root, env=cls.env, check=True, capture_output=True)
 
     def setUp(self):
-        self.apk = self.root / "build/app/outputs/flutter-apk/app-release.apk"
+        self.apk = self.root / "build/app/outputs/flutter-apk/app-arm64-v8a-release.apk"
         self.apk.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(self.v2_apk, self.apk)
+        for filename in ANDROID_APKS:
+            shutil.copy2(self.v2_apk, self.apk.parent / filename)
 
     def sign(self, **overrides):
         return run_shell(step("build-android", "Sign and verify APK")["run"],
@@ -253,9 +334,10 @@ class AndroidSigningTests(unittest.TestCase):
         result = self.sign()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn(self.fingerprint, result.stdout)
-        with zipfile.ZipFile(self.apk) as archive:
-            self.assertIn("META-INF/MANIFEST.MF", archive.namelist())
-            self.assertTrue(any(name.endswith(".RSA") for name in archive.namelist()))
+        for filename in ANDROID_APKS:
+            with zipfile.ZipFile(self.apk.parent / filename) as archive:
+                self.assertIn("META-INF/MANIFEST.MF", archive.namelist())
+                self.assertTrue(any(name.endswith(".RSA") for name in archive.namelist()))
         # 强制走旧版 JAR 验签路径，确认 V1 实际有效。
         checked = subprocess.run([str(self.apksigner), "verify", "--min-sdk-version", "23",
                                   "--max-sdk-version", "23", str(self.apk)], capture_output=True)
@@ -283,7 +365,7 @@ class AndroidSigningTests(unittest.TestCase):
         self.assertIn("missing or invalid", result.stdout)
 
     def test_invalid_apk_stops_signing(self):
-        self.apk.write_bytes(b"invalid apk")
+        (self.apk.parent / 'app-x86_64-release.apk').write_bytes(b"invalid apk")
         self.assertNotEqual(self.sign().returncode, 0)
 
     def test_existing_brand_certificate_is_reproducible(self):
@@ -299,12 +381,57 @@ class AndroidSigningTests(unittest.TestCase):
     def test_verification_runs_before_upload(self):
         names = [s.get("name") for s in WORKFLOW["jobs"]["build-android"]["steps"]]
         self.assertLess(names.index("Build APK"), names.index("Sign and verify APK"))
-        self.assertLess(names.index("Sign and verify APK"), names.index("Rename APK and get info"))
+        self.assertLess(names.index("Sign and verify APK"), names.index("Check signed Concord libraries"))
+        self.assertLess(names.index("Check signed Concord libraries"), names.index("Rename APK and get info"))
         self.assertLess(names.index("Rename APK and get info"), names.index("Upload artifact"))
 
 
-if __name__ == "__main__":
-    unittest.main()
+class AndroidPackageTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.source = self.root / 'build/app/outputs/flutter-apk'
+        self.source.mkdir(parents=True)
+        self.name = 'panghu 中文'
+        self.output = self.root / 'github-output'
+        self.env = dict(os.environ, DISPLAY_NAME=self.name, GITHUB_OUTPUT=str(self.output))
+        for filename, (_, abis) in ANDROID_APKS.items():
+            with zipfile.ZipFile(self.source / filename, 'w') as archive:
+                for abi in abis:
+                    for lib in ['libapp', 'libflutter', 'libconcord', 'libcore_jni', 'libconcord_tsnet']:
+                        archive.writestr(f'lib/{abi}/{lib}.so', abi)
+
+    def rename(self):
+        return run_shell(step('build-android', 'Rename APK and get info')['run'], self.root, self.env)
+
+    def test_only_arm64_uses_the_original_display_name(self):
+        self.assertIn('--split-per-abi', step('build-android', 'Build APK')['run'])
+        expected = {self.name + suffix + '.apk': (self.source / filename).read_bytes()
+                    for filename, (suffix, _) in ANDROID_APKS.items()}
+        result = self.rename()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        pattern = step('build-android', 'Upload artifact')['with']['path']
+        self.assertEqual({p.name: p.read_bytes() for p in self.root.glob(pattern)}, expected)
+        main = self.name + '.apk'
+        self.assertEqual(self.output.read_text().splitlines(), [f'file_name={main}', f'file_size={len(expected[main])}'])
+
+    def test_universal_cannot_be_mislabelled_as_arm64(self):
+        shutil.copy2(self.source / 'app-release.apk', self.source / 'app-arm64-v8a-release.apk')
+        self.assertNotEqual(self.rename().returncode, 0)
+        self.assertFalse(self.output.exists())
+
+    def test_rejects_mixed_core_before_delivery(self):
+        with zipfile.ZipFile(self.source / 'app-release.apk', 'a') as archive:
+            archive.writestr('lib/arm64-v8a/libclash.so', 'panghu')
+        self.assertNotEqual(self.rename().returncode, 0)
+        self.assertFalse(self.output.exists())
+
+    def test_missing_core_prevents_delivery(self):
+        with zipfile.ZipFile(self.source / 'app-armeabi-v7a-release.apk', 'w') as archive:
+            archive.writestr('lib/armeabi-v7a/libflutter.so', 'panghu')
+        self.assertNotEqual(self.rename().returncode, 0)
+        self.assertFalse(self.output.exists())
 
 
 class BuildSelectionTests(unittest.TestCase):
@@ -325,7 +452,10 @@ class BuildSelectionTests(unittest.TestCase):
         self.assertEqual(download['run-id'], '${{ github.run_id }}')
 
     packages = [
-        ('android', 'panghu-android.apk', 'android', 'android', 'panghu.apk'),
+        ('android', 'panghu.apk', 'android', 'android', 'panghu.apk'),
+        ('android', 'panghu-arm.apk', 'android', 'android-arm', 'panghu-arm.apk'),
+        ('android', 'panghu-amd64.apk', 'android', 'android-amd64', 'panghu-amd64.apk'),
+        ('android', 'panghu-universal.apk', 'android', 'android-universal', 'panghu-universal.apk'),
         ('macos', 'panghu-macos-arm64.dmg', 'macos', 'macos-arm64', 'panghu-macOS-arm64.dmg'),
         ('macos', 'panghu-macos-intel.dmg', 'macos-intel', 'macos-amd64', 'panghu-macOS-intel.dmg'),
         ('windows', 'panghu-windows-setup.exe', 'windows-exe', 'windows-exe', 'panghu-Setup.exe'),
@@ -348,16 +478,22 @@ curl() {
             root = Path(directory)
             env = dict(os.environ, BUILD_ID='panghu', R2_BUCKET='panghu', WEBHOOK_SECRET='panghu-test',
                        R2_ENDPOINT='https://panghu.example', CALLBACK_URL='https://panghu.example/github-webhook',
-                       GITHUB_RUN_ID='123', GITHUB_RUN_ATTEMPT='1', PLATFORM='all', DOWNLOAD_RESULT='success',
+                       GITHUB_RUN_ID='123', GITHUB_RUN_ATTEMPT='1', PLATFORM='all', SOURCE_RESULT='success', DOWNLOAD_RESULT='success',
                        APP_NAME='panghu', DISPLAY_NAME='panghu', ANDROID_RESULT='success', MACOS_RESULT='success',
                        MACOS_INTEL_RESULT='success', WINDOWS_RESULT='success')
             env.update(overrides)
+            marker = root / 'artifacts/concord-source/revision'
+            marker.parent.mkdir(parents=True)
+            marker.write_text(env.get('REVISION', 'a'*40))
             # Even unselected packages exist, to catch accidental uploads.
             for _, source, folder, target, _ in self.packages:
                 if target == missing:
                     continue
-                package = root / f'artifacts/{folder}-build' / source
-                package.parent.mkdir(parents=True)
+                if folder == 'android':
+                    source = source.replace('panghu', env['DISPLAY_NAME'])
+                prefix = env.get('PREFIX', 'concord-' + 'a'*40 + '-')
+                package = root / f'artifacts/{prefix}{folder}-build' / source
+                package.parent.mkdir(parents=True, exist_ok=True)
                 package.write_bytes(b'OK')
             (root / 'uploads').write_text('')
             result = run_shell(mocks + script, root, env)
@@ -394,16 +530,35 @@ curl() {
             self.assertIs(payload['check_runner'], True)
             self.assertNotIn('artifacts', payload)
 
+    def test_android_keys_preserve_display_name_and_primary_link(self):
+        code, payload, uploads = self.run_callback(PLATFORM='android', DISPLAY_NAME='panghu 中文')
+        self.assertEqual(code, 0)
+        keys = [f'panghu/android/panghu 中文{suffix}.apk' for suffix in ('', '-arm', '-amd64', '-universal')]
+        self.assertEqual(uploads, ['s3://panghu/' + key for key in keys])
+        self.assertEqual([a['file_key'] for a in payload['artifacts']], keys)
+        self.assertEqual(payload['artifacts'][0]['platform'], 'android')
+
     def test_retry_uses_previous_artifacts_without_previous_outputs(self):
         code, payload, uploads = self.run_callback(GITHUB_RUN_ATTEMPT='2', MACOS_INTEL_RESULT='skipped',
                                                    ANDROID_RESULT='', WINDOWS_RESULT='')
         self.assertEqual(code, 0)
         self.assertEqual(payload['status'], 'success')
-        self.assertEqual(len(uploads), 4)
+        self.assertEqual(len(uploads), len(self.packages))
         self.assertCountEqual([item['platform'] for item in payload['artifacts']], [p[3] for p in self.packages])
 
+    def test_retry_does_not_mix_legacy_or_other_revision_artifacts(self):
+        for args in [dict(PREFIX=''), dict(REVISION='b'*40), dict(REVISION=''),
+                     dict(SOURCE_RESULT='failure', ANDROID_RESULT='skipped')]:
+            with self.subTest(args=args):
+                code, payload, uploads = self.run_callback(GITHUB_RUN_ATTEMPT='2', **args)
+                self.assertNotEqual(code, 0)
+                self.assertEqual(payload['status'], 'failed')
+                self.assertIs(payload['check_runner'], False)
+                self.assertEqual(uploads, [])
+
     def test_missing_file_or_transfer_error_is_not_a_runner_failure(self):
-        for args in [dict(missing='macos-amd64'), dict(UPLOAD_ERROR='1'), dict(DOWNLOAD_RESULT='failure')]:
+        for args in [*(dict(missing=p[3]) for p in self.packages),
+                     dict(UPLOAD_ERROR='1'), dict(DOWNLOAD_RESULT='failure')]:
             with self.subTest(args=args):
                 code, payload, uploads = self.run_callback(GITHUB_RUN_ATTEMPT='2', **args)
                 self.assertNotEqual(code, 0)
@@ -422,8 +577,13 @@ class WindowsFlutterSetupTests(unittest.TestCase):
         self.assertNotIn('windows.zip', str(job))
         self.assertIn('build_inno_setup.dart', step('build-windows', 'Build Inno Setup EXE')['run'])
         uploads = [s['with'] for s in job['steps'] if s.get('uses', '').startswith('actions/upload-artifact@')]
-        self.assertEqual([u['name'] for u in uploads], ['windows-exe-build'])
+        self.assertEqual([u['name'] for u in uploads], ['concord-${{ steps.source.outputs.sha }}-windows-exe-build'])
         self.assertEqual(uploads[0]['path'], job['outputs']['exe_file_name'])
+        names = [s.get('name') for s in job['steps']]
+        self.assertLess(names.index('Prepare Inno Setup 6'), names.index('Build Inno Setup EXE'))
+        self.assertLess(names.index('Build Inno Setup EXE'), names.index('Verify installed Windows package'))
+        self.assertLess(names.index('Verify installed Windows package'), names.index('Upload EXE artifact'))
+        self.assertIn('--check-installed', step('build-windows', 'Verify installed Windows package')['run'])
 
     def test_unzip_is_installed_before_flutter_setup(self):
         names = [s.get("name") for s in WORKFLOW["jobs"]["build-windows"]["steps"]]
@@ -480,3 +640,7 @@ fi
                     names.index("Install CocoaPods dependencies") + 1,
                     names.index("Build macOS"),
                 )
+
+
+if __name__ == "__main__":
+    unittest.main()
