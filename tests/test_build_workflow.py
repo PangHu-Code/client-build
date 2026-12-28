@@ -89,7 +89,13 @@ fi
         self.assertEqual(attempts, 3)
         self.assertEqual(exports, "")
 
-    def test_android_only_installs_the_pinned_toolchain_and_three_targets(self):
+    def test_android_installs_rustfmt_for_armv7_even_on_retry(self):
+        setup = step('build-android', 'Setup Rust')['with']
+        retry = step('build-android', 'Retry Rust setup after network failure')['run']
+        self.assertIn('rustfmt', setup['components'].split(','))
+        self.assertRegex(retry, r'rustup toolchain install .* --component rustfmt\b')
+
+    def test_android_installs_the_pinned_toolchain_and_three_targets(self):
         job = 'build-android'
         setup = step(job, 'Setup Rust')
         retry = step(job, 'Retry Rust setup after network failure')

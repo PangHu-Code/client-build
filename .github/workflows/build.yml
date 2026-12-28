@@ -502,6 +502,8 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: '1.100.0'
+          # boring-sys 通过格式化后的绑定识别 ARMv7 的 ErrLib 类型。
+          components: rustfmt
           targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
 
       - name: Retry Rust setup after network failure
@@ -512,7 +514,7 @@ jobs:
           for attempt in 1 2 3; do
             echo "Retrying Rust setup in $((attempt * 10)) seconds (${attempt}/3)..."
             sleep $((attempt * 10))
-            if rustup toolchain install 1.100.0 --target aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android --profile minimal --no-self-update; then
+            if rustup toolchain install 1.100.0 --target aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android --component rustfmt --profile minimal --no-self-update; then
               rustup default 1.100.0
               echo "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}" >> "$GITHUB_ENV"
               echo "CARGO_TERM_COLOR=${CARGO_TERM_COLOR:-always}" >> "$GITHUB_ENV"
