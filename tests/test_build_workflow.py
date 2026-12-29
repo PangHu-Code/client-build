@@ -110,20 +110,26 @@ fi
 
 
 class ConcordWorkflowTests(unittest.TestCase):
-    def test_bot_source_branch_and_callback_are_not_hardcoded(self):
-        # PyYAML 1.1 may parse the workflow's `on` key as True.
+    def test_public_inputs_exclude_brand_and_callback(self):
         inputs = WORKFLOW.get('on', WORKFLOW.get(True))['workflow_dispatch']['inputs']
-        self.assertEqual(inputs['client_ref']['default'], 'main')
-        checkout = WORKFLOW['jobs']['resolve-client']['steps'][0]['with']
-        self.assertEqual(checkout['ref'], "${{ github.event.inputs.client_ref || 'main' }}")
-        for key in ('build_id', 'callback_url'):
-            self.assertFalse(inputs[key]['required'])
-            self.assertFalse(inputs[key].get('default'))
-        self.assertEqual(WORKFLOW['jobs']['callback']['if'],
-                         "${{ always() && github.event.inputs.build_id != '' && github.event.inputs.callback_url != '' }}")
+        self.assertEqual(set(inputs), {'platform', 'build_id'})
+        self.assertTrue(inputs['build_id']['required'])
+        self.assertEqual(WORKFLOW['permissions'], {'contents': 'read', 'id-token': 'write'})
+        self.assertEqual(WORKFLOW['jobs']['resolve-client']['steps'][0]['with']['ref'], '${{ github.ref }}')
+        for forbidden in ['upload-artifact', 'download-artifact', 'callback_url', 'secrets.WEBHOOK_SECRET',
+                          'inputs.brand_', 'aws s3', 'GITHUB_STEP_SUMMARY']:
+            self.assertNotIn(forbidden, str(WORKFLOW))
+        for name, job in WORKFLOW['jobs'].items():
+            self.assertEqual('secrets.R2_' in str(job), name == 'resolve-client')
+            self.assertNotIn('outputs', job)
+            for action in (s['uses'] for s in job['steps'] if 'uses' in s):
+                self.assertRegex(action, r'@[0-9a-f]{40}$')
+            for checkout in (step for step in job['steps'] if 'checkout@' in step.get('uses', '')):
+                self.assertFalse(checkout['with']['persist-credentials'])
+        self.assertIn('--require-hashes', step('resolve-client', 'Install isolated signer')['run'])
+        self.assertIn(' resolve', step('resolve-client', 'Register private upload slots')['run'])
 
     def test_platforms_require_same_revision_and_never_build_legacy_core(self):
-        self.assertEqual(WORKFLOW['permissions']['actions'], 'read')
         builds = {
             'build-macos': 'scripts/build_concord_macos.py --arch arm64 --dmg',
             'build-macos-intel': 'scripts/build_concord_macos.py --arch x86_64 --dmg',
@@ -134,7 +140,7 @@ class ConcordWorkflowTests(unittest.TestCase):
             with self.subTest(job=name):
                 job = WORKFLOW['jobs'][name]
                 self.assertEqual(job['needs'], 'resolve-client')
-                self.assertEqual(step(name, 'Read source revision')['with']['name'], 'concord-source')
+                self.assertIn('ci_delivery.py config', step(name, 'Require pinned commit')['run'])
                 self.assertEqual(step(name, 'Checkout private repo')['with']['ref'], '${{ steps.source.outputs.sha }}')
                 self.assertIn(command, str(job))
                 for legacy in ['go build', 'buildkit', 'CORE_SHA256', 'submodules: recursive', 'codesign --force']:
@@ -142,10 +148,8 @@ class ConcordWorkflowTests(unittest.TestCase):
                 if name != 'build-android':
                     self.assertNotIn('Setup Rust', str(job))
                     self.assertNotIn('Setup Go', str(job))
-                upload, = [s['with'] for s in job['steps'] if 'upload-artifact@' in s.get('uses', '')]
-                self.assertTrue(upload['name'].startswith('concord-${{ steps.source.outputs.sha }}-'))
-                self.assertTrue(upload['overwrite'])
-                self.assertEqual(upload['if-no-files-found'], 'error')
+                self.assertIn('ci_delivery.py apply', step(name, 'Apply brand config')['run'])
+                self.assertEqual(job['steps'][-1], step(name, 'Upload privately'))
 
     def test_old_source_or_invalid_input_stops_before_build(self):
         script = step('resolve-client', 'Validate Concord source')['run']
@@ -169,10 +173,9 @@ class ConcordWorkflowTests(unittest.TestCase):
                 invalid = run_shell(script, root, dict(env, **values))
                 self.assertNotEqual(invalid.returncode, 0)
                 self.assertIn('::error::无效', invalid.stdout + invalid.stderr)
-            # Only the commit id is shared with the runners, never a checkout or credentials.
-            result = run_shell('git() { echo ' + 'a'*40 + '; }\n' + script, root, env)
+            result = run_shell(script, root, env)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual((root / 'revision').read_text().strip(), 'a'*40)
+            self.assertFalse((root / 'revision').exists())
 
 
 class AndroidSigningOutputTests(unittest.TestCase):
@@ -294,7 +297,8 @@ class AndroidSigningTests(unittest.TestCase):
         cls.root = Path(cls.temp.name)
         (cls.root / "android/app").mkdir(parents=True)
         cls.env = dict(os.environ, BRAND_PACKAGE_ID="com.panghu.app", BRAND_APP_NAME="panghu",
-                       SIGNING_SALT="panghu-test-only-salt", SIGNING_PASSWORD="panghu123456",
+                       SIGNING_SEED=hmac.new(b'panghu-test-only-salt', b'android-keystore-v1:com.panghu.app',
+                                             hashlib.sha256).hexdigest(), SIGNING_PASSWORD="panghu123456",
                        GITHUB_OUTPUT=str(cls.root / "github-output"),
                        ANDROID_SDK_ROOT=str(cls.sdk), RUNNER_TEMP=str(cls.root))
         generated = run_shell(step("build-android", "Setup Android signing")["run"], cls.root, cls.env)
@@ -387,7 +391,7 @@ class AndroidSigningTests(unittest.TestCase):
         self.assertLess(names.index("Build APK"), names.index("Sign and verify APK"))
         self.assertLess(names.index("Sign and verify APK"), names.index("Check signed Concord libraries"))
         self.assertLess(names.index("Check signed Concord libraries"), names.index("Rename APK and get info"))
-        self.assertLess(names.index("Rename APK and get info"), names.index("Upload artifact"))
+        self.assertLess(names.index("Rename APK and get info"), names.index("Upload privately"))
 
 
 class AndroidPackageTests(unittest.TestCase):
@@ -419,7 +423,7 @@ class AndroidPackageTests(unittest.TestCase):
                     for filename, (suffix, _) in ANDROID_APKS.items()}
         result = self.rename()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        pattern = step('build-android', 'Upload artifact')['with']['path']
+        pattern = 'build/android-dist/*.apk'
         self.assertEqual({p.name: p.read_bytes() for p in self.root.glob(pattern)}, expected)
         main = self.name + '.apk'
         self.assertEqual(self.output.read_text().splitlines(), [f'file_name={main}', f'file_size={len(expected[main])}'])
@@ -475,143 +479,37 @@ class BuildSelectionTests(unittest.TestCase):
         self.assertEqual(jobs['build-macos-intel']['if'], jobs['build-macos']['if'])
         self.assertIn('always()', jobs['callback']['if'])
 
-    def test_download_includes_artifacts_from_the_same_run(self):
-        job = WORKFLOW['jobs']['callback']
-        self.assertEqual(job['permissions']['actions'], 'read')
-        download = step('callback', 'Download all artifacts')['with']
-        self.assertEqual(download['github-token'], '${{ github.token }}')
-        self.assertEqual(download['run-id'], '${{ github.run_id }}')
+    def test_callback_only_wakes_verification_and_does_not_merge_packages(self):
+        callback = WORKFLOW['jobs']['callback']
+        self.assertEqual(set(callback['needs']), set(WORKFLOW['jobs']) - {'callback'})
+        self.assertIn('ci_delivery.py complete', step('callback', 'Request reconciliation')['run'])
+        for forbidden in ['R2_', 'inputs.brand', 'curl ', 'needs.', 'actions/download-']:
+            self.assertNotIn(forbidden, str(callback))
 
-    packages = [
-        ('android', 'panghu.apk', 'android', 'android', 'panghu.apk'),
-        ('android', 'panghu-universal.apk', 'android', 'android-universal', 'panghu-universal.apk'),
-        ('macos', 'panghu-macos-arm64.dmg', 'macos', 'macos-arm64', 'panghu-macOS-arm64.dmg'),
-        ('macos', 'panghu-macos-intel.dmg', 'macos-intel', 'macos-amd64', 'panghu-macOS-intel.dmg'),
-        ('windows', 'panghu-windows-setup.exe', 'windows-exe', 'windows-exe', 'panghu-Setup.exe'),
-    ]
-
-    def run_callback(self, missing=None, **overrides):
-        if not shutil.which('jq'):
-            self.skipTest('jq is required for the callback script')
-        script = step('callback', 'Upload to R2 and callback')['run']
-        mocks = """
-aws() { echo "$4" >> uploads; [[ -z "${UPLOAD_ERROR:-}" ]]; }
-curl() {
-  printf '%s' "${!#}" > callback.json
-  for arg in "$@"; do
-    if [[ "$arg" == 'X-Hub-Signature-256: '* ]]; then printf '%s' "$arg" > signature; fi
-  done
-}
-"""
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            env = dict(os.environ, BUILD_ID='panghu', R2_BUCKET='panghu', WEBHOOK_SECRET='panghu-test',
-                       R2_ENDPOINT='https://panghu.example', CALLBACK_URL='https://panghu.example/github-webhook',
-                       GITHUB_RUN_ID='123', GITHUB_RUN_ATTEMPT='1', PLATFORM='all', SOURCE_RESULT='success', DOWNLOAD_RESULT='success',
-                       APP_NAME='panghu', DISPLAY_NAME='panghu', ANDROID_RESULT='success', MACOS_RESULT='success',
-                       MACOS_INTEL_RESULT='success', WINDOWS_RESULT='success')
-            env.update(overrides)
-            marker = root / 'artifacts/concord-source/revision'
-            marker.parent.mkdir(parents=True)
-            marker.write_text(env.get('REVISION', 'a'*40))
-            # Even unselected packages exist, to catch accidental uploads.
-            for _, source, folder, target, _ in self.packages:
-                if target == missing:
-                    continue
-                if folder == 'android':
-                    source = source.replace('panghu', env['DISPLAY_NAME'])
-                prefix = env.get('PREFIX', 'concord-' + 'a'*40 + '-')
-                package = root / f'artifacts/{prefix}{folder}-build' / source
-                package.parent.mkdir(parents=True, exist_ok=True)
-                package.write_bytes(b'OK')
-            (root / 'uploads').write_text('')
-            result = run_shell(mocks + script, root, env)
-            self.assertTrue((root / 'callback.json').exists(), result.stdout + result.stderr)
-            body = (root / 'callback.json').read_bytes()
-            sig = hmac.new(b'panghu-test', body, hashlib.sha256).hexdigest()
-            self.assertEqual((root / 'signature').read_text(), 'X-Hub-Signature-256: sha256=' + sig)
-            payload = json.loads(body)['client_payload']
-            self.assertEqual(payload['workflow_run_id'], '123')
-            self.assertEqual(payload['run_attempt'], int(env['GITHUB_RUN_ATTEMPT']))
-            return result.returncode, payload, (root / 'uploads').read_text().splitlines()
-
-    def test_uploads_and_callback_match_each_system_combination(self):
-        for selection in ('android', 'macos', 'windows', 'android,macos', 'android,windows', 'macos,windows', 'all'):
-            with self.subTest(selection=selection):
-                code, payload, uploads = self.run_callback(PLATFORM=selection)
-                self.assertEqual(code, 0)
-                expected = [
-                    {'platform': target, 'file_key': f'panghu/{folder}/{name}', 'file_size': 2}
-                    for system, _, folder, target, name in self.packages
-                    if selection == 'all' or system in selection.split(',')
-                ]
-                self.assertCountEqual(uploads, ['s3://panghu/' + item['file_key'] for item in expected])
-                self.assertEqual(payload['status'], 'success')
-                self.assertCountEqual(payload['artifacts'], expected)
-
-    def test_abandoned_job_requests_verification_without_partial_upload(self):
-        for result in ('abandoned', 'cancelled', 'failure'):
-            code, payload, uploads = self.run_callback(MACOS_RESULT=result, DOWNLOAD_RESULT='skipped')
-            self.assertEqual(code, 0)
-            self.assertEqual(uploads, [])
-            self.assertEqual(payload['status'], 'failed')
-            self.assertIn(result, payload['error_message'])
-            self.assertIs(payload['check_runner'], True)
-            self.assertNotIn('artifacts', payload)
-
-    def test_android_keys_preserve_display_name_and_primary_link(self):
-        code, payload, uploads = self.run_callback(PLATFORM='android', DISPLAY_NAME='panghu 中文')
-        self.assertEqual(code, 0)
-        keys = [f'panghu/android/panghu 中文{suffix}.apk' for suffix in ('', '-universal')]
-        self.assertEqual(uploads, ['s3://panghu/' + key for key in keys])
-        self.assertEqual([a['file_key'] for a in payload['artifacts']], keys)
-        self.assertEqual(payload['artifacts'][0]['platform'], 'android')
-
-    def test_retry_uses_previous_artifacts_without_previous_outputs(self):
-        code, payload, uploads = self.run_callback(GITHUB_RUN_ATTEMPT='2', MACOS_INTEL_RESULT='skipped',
-                                                   ANDROID_RESULT='', WINDOWS_RESULT='')
-        self.assertEqual(code, 0)
-        self.assertEqual(payload['status'], 'success')
-        self.assertEqual(len(uploads), len(self.packages))
-        self.assertCountEqual([item['platform'] for item in payload['artifacts']], [p[3] for p in self.packages])
-
-    def test_retry_does_not_mix_legacy_or_other_revision_artifacts(self):
-        for args in [dict(PREFIX=''), dict(REVISION='b'*40), dict(REVISION=''),
-                     dict(SOURCE_RESULT='failure', ANDROID_RESULT='skipped')]:
-            with self.subTest(args=args):
-                code, payload, uploads = self.run_callback(GITHUB_RUN_ATTEMPT='2', **args)
-                self.assertNotEqual(code, 0)
-                self.assertEqual(payload['status'], 'failed')
-                self.assertIs(payload['check_runner'], False)
-                self.assertEqual(uploads, [])
-
-    def test_missing_file_or_transfer_error_is_not_a_runner_failure(self):
-        for args in [*(dict(missing=p[3]) for p in self.packages),
-                     dict(UPLOAD_ERROR='1'), dict(DOWNLOAD_RESULT='failure')]:
-            with self.subTest(args=args):
-                code, payload, uploads = self.run_callback(GITHUB_RUN_ATTEMPT='2', **args)
-                self.assertNotEqual(code, 0)
-                self.assertEqual(payload['status'], 'failed')
-                self.assertIs(payload['check_runner'], False)
-                self.assertNotIn('artifacts', payload)
-                if 'UPLOAD_ERROR' not in args:
-                    self.assertEqual(uploads, [])
+    def test_per_platform_upload_uses_separate_targets(self):
+        for job, target in [('build-macos', 'macos-arm64'), ('build-macos-intel', 'macos-amd64'),
+                            ('build-windows', 'windows-exe'), ('build-android', 'android')]:
+            upload = step(job, 'Upload privately')
+            self.assertTrue(upload['run'].endswith('ci_delivery.py ' + target))
+            if target == 'android':
+                self.assertIn('brand_display_name', upload['env']['DISPLAY_NAME'])
+                self.assertIn('steps.source.outputs.seed', step(job, 'Setup Android signing')['env']['SIGNING_SEED'])
+            else:
+                self.assertIn('outputs.file_name', upload['env']['PACKAGE_FILE'])
 
 
 class WindowsFlutterSetupTests(unittest.TestCase):
     def test_only_the_inno_installer_is_packaged_and_uploaded(self):
         job = WORKFLOW['jobs']['build-windows']
-        self.assertEqual(set(job['outputs']), {'exe_file_name', 'exe_file_size'})
         self.assertNotIn('Compress-Archive', str(job))
         self.assertNotIn('windows.zip', str(job))
         self.assertIn('build_inno_setup.dart', step('build-windows', 'Build Inno Setup EXE')['run'])
-        uploads = [s['with'] for s in job['steps'] if s.get('uses', '').startswith('actions/upload-artifact@')]
-        self.assertEqual([u['name'] for u in uploads], ['concord-${{ steps.source.outputs.sha }}-windows-exe-build'])
-        self.assertEqual(uploads[0]['path'], job['outputs']['exe_file_name'])
+        self.assertEqual(step('build-windows', 'Upload privately')['env']['PACKAGE_FILE'],
+                         '${{ steps.build_exe.outputs.file_name }}')
         names = [s.get('name') for s in job['steps']]
         self.assertLess(names.index('Prepare Inno Setup 6'), names.index('Build Inno Setup EXE'))
         self.assertLess(names.index('Build Inno Setup EXE'), names.index('Verify installed Windows package'))
-        self.assertLess(names.index('Verify installed Windows package'), names.index('Upload EXE artifact'))
+        self.assertLess(names.index('Verify installed Windows package'), names.index('Upload privately'))
         self.assertIn('--check-installed', step('build-windows', 'Verify installed Windows package')['run'])
 
     def test_unzip_is_installed_before_flutter_setup(self):

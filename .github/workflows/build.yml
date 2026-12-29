@@ -8,69 +8,51 @@ on:
         required: true
         default: 'all'
         type: string
-      # 源码分支（默认 main，定制构建时可手动选择其他分支）
-      client_ref:
-        description: '源码分支名（默认 main；如需打定制版，填写 PangHu-Code/client 上对应的分支名）'
-        required: false
-        default: 'main'
-        type: string
-      # 品牌配置参数
-      brand_app_name:
-        description: '应用名称（英文，用于 exe/app 文件名）'
-        required: true
-        type: string
-      brand_display_name:
-        description: '显示名称（可中文，用于界面显示）'
-        required: true
-        type: string
-      brand_package_id:
-        description: '完整包名（如 com.panghu.demo）'
-        required: true
-        type: string
-      brand_oss_urls:
-        description: 'OSS 配置地址（多个用逗号分隔）'
-        required: true
-        type: string
-      brand_fixed_invite_code:
-        description: '固定邀请码（可选）'
-        required: false
-        default: ''
-        type: string
-      # Bot 回调参数（可选，Bot 触发时填写）
       build_id:
-        description: '打包任务 ID（Bot 触发时自动填写）'
-        required: false
+        description: 'Bot 派发的任务编号'
         type: string
-      callback_url:
-        description: '回调地址（Bot 触发时自动填写）'
-        required: false
-        type: string
+        required: true
 
 permissions:
   contents: read
-  actions: read
+  id-token: write
+
+env:
+  BUILD_ID: ${{ inputs.build_id }}
 
 jobs:
-  # 一个 run 只解析一次私库分支；单独补跑平台时仍从该 run 读取同一份 revision。
   resolve-client:
+    if: ${{ github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: PangHu-Code/client
           token: ${{ secrets.PRIVATE_REPO_TOKEN }}
-          ref: ${{ github.event.inputs.client_ref || 'main' }}
+          ref: ${{ github.ref }}
           persist-credentials: false
           sparse-checkout: |
             scripts
+            self-service-bot
             android/core/jni
             macos/ConcordTun
             windows/concord
             test/core
+      - name: Install isolated signer
+        run: |
+          python3 -m venv "$RUNNER_TEMP/signer"
+          "$RUNNER_TEMP/signer/bin/pip" install --require-hashes --only-binary=:all: -r scripts/delivery-requirements.txt
+      - name: Register private upload slots
+        id: source
+        env:
+          PLATFORM: ${{ inputs.platform }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: '"$RUNNER_TEMP/signer/bin/python" -I scripts/ci_delivery.py resolve'
       - name: Validate Concord source
         env:
-          APP_NAME: ${{ github.event.inputs.brand_app_name }}
-          DISPLAY_NAME: ${{ github.event.inputs.brand_display_name }}
+          APP_NAME: ${{ steps.source.outputs.brand_app_name }}
+          DISPLAY_NAME: ${{ steps.source.outputs.brand_display_name }}
           PLATFORM: ${{ github.event.inputs.platform }}
         run: |
           set -euo pipefail
@@ -88,41 +70,32 @@ jobs:
           for script in scripts/build_concord_macos.py scripts/concord/{release,windows,android}.py \
             scripts/concord/ensure_inno.ps1 android/core/jni/Cargo.lock macos/ConcordTun/launcher.c \
             windows/concord/{CMakeLists.txt,launcher.cpp} test/core/concord_installed_test.dart; do
-            test -s "$script" || { echo "::error::当前 client_ref 缺少 Concord 构建文件：$script"; exit 1; }
+            test -s "$script" || { echo "::error::当前提交缺少 Concord 构建文件：$script"; exit 1; }
           done
-          git rev-parse HEAD > "$RUNNER_TEMP/revision"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: concord-source
-          path: ${{ runner.temp }}/revision
-          overwrite: true
-          if-no-files-found: error
 
   build-macos:
     needs: resolve-client
     if: ${{ github.event.inputs.platform == 'all' || contains(format(',{0},', github.event.inputs.platform), ',macos,') }}
     # 首轮按目标架构分开排队；第一次补跑换另一种主机，后续回到原生主机。DMG 架构只由 --arch 决定。
     runs-on: ${{ github.run_attempt == '2' && 'macos-15-intel' || 'macos-15' }}
-    outputs:
-      file_name: ${{ steps.build.outputs.file_name }}
-      file_size: ${{ steps.build.outputs.file_size }}
     steps:
-      - name: Read source revision
-        uses: actions/download-artifact@v4
+      - name: Checkout trusted delivery helper
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
-          name: concord-source
-          path: ${{ runner.temp }}/source
-          github-token: ${{ github.token }}
-          run-id: ${{ github.run_id }}
+          repository: PangHu-Code/client
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          ref: ${{ github.ref }}
+          persist-credentials: false
+          path: bootstrap
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/ci_delivery.py
+            /self-service-bot/wrangler.toml
       - name: Require pinned commit
-        shell: bash
         id: source
-        run: |
-          sha=$(cat "$RUNNER_TEMP/source/revision")
-          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || exit 1
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+        run: python3 -I bootstrap/scripts/ci_delivery.py config
       - name: Checkout private repo
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: PangHu-Code/client
           token: ${{ secrets.PRIVATE_REPO_TOKEN }}
@@ -133,13 +106,13 @@ jobs:
         run: git submodule update --init -- plugins/tray_manager
 
       - name: Setup Flutter (macOS arm64)
-        uses: subosito/flutter-action@v2
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
         with:
           flutter-version: '3.44.0'
           cache: true
 
       - name: Cache Pub
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.pub-cache
           key: pub-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pubspec.yaml', 'pubspec.lock') }}
@@ -148,12 +121,12 @@ jobs:
 
       - name: Apply brand config
         env:
-          BRAND_APP_NAME: ${{ github.event.inputs.brand_app_name }}
-          BRAND_DISPLAY_NAME: ${{ github.event.inputs.brand_display_name }}
-          BRAND_PACKAGE_ID: ${{ github.event.inputs.brand_package_id }}
-          BRAND_OSS_URLS: ${{ github.event.inputs.brand_oss_urls }}
-          BRAND_FIXED_INVITE_CODE: ${{ github.event.inputs.brand_fixed_invite_code }}
-        run: dart scripts/apply_brand.dart
+          BRAND_APP_NAME: ${{ steps.source.outputs.brand_app_name }}
+          BRAND_DISPLAY_NAME: ${{ steps.source.outputs.brand_display_name }}
+          BRAND_PACKAGE_ID: ${{ steps.source.outputs.brand_package_id }}
+          BRAND_OSS_URLS: ${{ steps.source.outputs.brand_oss_urls }}
+          BRAND_FIXED_INVITE_CODE: ${{ steps.source.outputs.brand_fixed_invite_code }}
+        run: python3 -I scripts/ci_delivery.py apply
 
       - name: Install dependencies
         run: flutter pub get --enforce-lockfile
@@ -185,45 +158,40 @@ jobs:
       - name: Build macOS
         id: build
         env:
-          APP_NAME: ${{ github.event.inputs.brand_app_name }}
+          APP_NAME: ${{ steps.source.outputs.brand_app_name }}
         run: |
           FILE_NAME="${APP_NAME}-macos-arm64.dmg"
           python3 scripts/build_concord_macos.py --arch arm64 --dmg "dist/$FILE_NAME"
           echo "file_name=$FILE_NAME" >> "$GITHUB_OUTPUT"
           echo "file_size=$(stat -f%z "dist/$FILE_NAME")" >> "$GITHUB_OUTPUT"
 
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: concord-${{ steps.source.outputs.sha }}-macos-build
-          overwrite: true
-          path: dist/${{ steps.build.outputs.file_name }}
-          if-no-files-found: error
+      - name: Upload privately
+        env:
+          PACKAGE_FILE: dist/${{ steps.build.outputs.file_name }}
+        run: python3 -I scripts/ci_delivery.py macos-arm64
 
   build-macos-intel:
     needs: resolve-client
     if: ${{ github.event.inputs.platform == 'all' || contains(format(',{0},', github.event.inputs.platform), ',macos,') }}
     runs-on: ${{ github.run_attempt == '2' && 'macos-15' || 'macos-15-intel' }}
-    outputs:
-      file_name: ${{ steps.build.outputs.file_name }}
-      file_size: ${{ steps.build.outputs.file_size }}
     steps:
-      - name: Read source revision
-        uses: actions/download-artifact@v4
+      - name: Checkout trusted delivery helper
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
-          name: concord-source
-          path: ${{ runner.temp }}/source
-          github-token: ${{ github.token }}
-          run-id: ${{ github.run_id }}
+          repository: PangHu-Code/client
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          ref: ${{ github.ref }}
+          persist-credentials: false
+          path: bootstrap
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/ci_delivery.py
+            /self-service-bot/wrangler.toml
       - name: Require pinned commit
-        shell: bash
         id: source
-        run: |
-          sha=$(cat "$RUNNER_TEMP/source/revision")
-          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || exit 1
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+        run: python3 -I bootstrap/scripts/ci_delivery.py config
       - name: Checkout private repo
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: PangHu-Code/client
           token: ${{ secrets.PRIVATE_REPO_TOKEN }}
@@ -234,13 +202,13 @@ jobs:
         run: git submodule update --init -- plugins/tray_manager
 
       - name: Setup Flutter (macOS x86_64)
-        uses: subosito/flutter-action@v2
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
         with:
           flutter-version: '3.44.0'
           cache: true
 
       - name: Cache Pub
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.pub-cache
           key: pub-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pubspec.yaml', 'pubspec.lock') }}
@@ -249,12 +217,12 @@ jobs:
 
       - name: Apply brand config
         env:
-          BRAND_APP_NAME: ${{ github.event.inputs.brand_app_name }}
-          BRAND_DISPLAY_NAME: ${{ github.event.inputs.brand_display_name }}
-          BRAND_PACKAGE_ID: ${{ github.event.inputs.brand_package_id }}
-          BRAND_OSS_URLS: ${{ github.event.inputs.brand_oss_urls }}
-          BRAND_FIXED_INVITE_CODE: ${{ github.event.inputs.brand_fixed_invite_code }}
-        run: dart scripts/apply_brand.dart
+          BRAND_APP_NAME: ${{ steps.source.outputs.brand_app_name }}
+          BRAND_DISPLAY_NAME: ${{ steps.source.outputs.brand_display_name }}
+          BRAND_PACKAGE_ID: ${{ steps.source.outputs.brand_package_id }}
+          BRAND_OSS_URLS: ${{ steps.source.outputs.brand_oss_urls }}
+          BRAND_FIXED_INVITE_CODE: ${{ steps.source.outputs.brand_fixed_invite_code }}
+        run: python3 -I scripts/ci_delivery.py apply
 
       - name: Install dependencies
         run: flutter pub get --enforce-lockfile
@@ -286,45 +254,40 @@ jobs:
       - name: Build macOS
         id: build
         env:
-          APP_NAME: ${{ github.event.inputs.brand_app_name }}
+          APP_NAME: ${{ steps.source.outputs.brand_app_name }}
         run: |
           FILE_NAME="${APP_NAME}-macos-intel.dmg"
           python3 scripts/build_concord_macos.py --arch x86_64 --dmg "dist/$FILE_NAME"
           echo "file_name=$FILE_NAME" >> "$GITHUB_OUTPUT"
           echo "file_size=$(stat -f%z "dist/$FILE_NAME")" >> "$GITHUB_OUTPUT"
 
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: concord-${{ steps.source.outputs.sha }}-macos-intel-build
-          overwrite: true
-          path: dist/${{ steps.build.outputs.file_name }}
-          if-no-files-found: error
+      - name: Upload privately
+        env:
+          PACKAGE_FILE: dist/${{ steps.build.outputs.file_name }}
+        run: python3 -I scripts/ci_delivery.py macos-amd64
 
   build-windows:
     needs: resolve-client
     if: ${{ github.event.inputs.platform == 'all' || contains(format(',{0},', github.event.inputs.platform), ',windows,') }}
     runs-on: windows-latest
-    outputs:
-      exe_file_name: ${{ steps.build_exe.outputs.file_name }}
-      exe_file_size: ${{ steps.build_exe.outputs.file_size }}
     steps:
-      - name: Read source revision
-        uses: actions/download-artifact@v4
+      - name: Checkout trusted delivery helper
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
-          name: concord-source
-          path: ${{ runner.temp }}/source
-          github-token: ${{ github.token }}
-          run-id: ${{ github.run_id }}
+          repository: PangHu-Code/client
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          ref: ${{ github.ref }}
+          persist-credentials: false
+          path: bootstrap
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/ci_delivery.py
+            /self-service-bot/wrangler.toml
       - name: Require pinned commit
-        shell: pwsh
         id: source
-        run: |
-          $sha = (Get-Content -Raw (Join-Path $env:RUNNER_TEMP 'source/revision')).Trim()
-          if ($sha -cnotmatch '^[0-9a-f]{40}$') { throw 'Invalid client revision' }
-          "sha=$sha" >> $env:GITHUB_OUTPUT
+        run: python -I bootstrap/scripts/ci_delivery.py config
       - name: Checkout private repo
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: PangHu-Code/client
           token: ${{ secrets.PRIVATE_REPO_TOKEN }}
@@ -347,19 +310,19 @@ jobs:
           exit 1
 
       - name: Setup Flutter (Windows)
-        uses: subosito/flutter-action@v2
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
         with:
           flutter-version: '3.44.0'
           cache: true
 
       - name: Apply brand config
         env:
-          BRAND_APP_NAME: ${{ github.event.inputs.brand_app_name }}
-          BRAND_DISPLAY_NAME: ${{ github.event.inputs.brand_display_name }}
-          BRAND_PACKAGE_ID: ${{ github.event.inputs.brand_package_id }}
-          BRAND_OSS_URLS: ${{ github.event.inputs.brand_oss_urls }}
-          BRAND_FIXED_INVITE_CODE: ${{ github.event.inputs.brand_fixed_invite_code }}
-        run: dart scripts/apply_brand.dart
+          BRAND_APP_NAME: ${{ steps.source.outputs.brand_app_name }}
+          BRAND_DISPLAY_NAME: ${{ steps.source.outputs.brand_display_name }}
+          BRAND_PACKAGE_ID: ${{ steps.source.outputs.brand_package_id }}
+          BRAND_OSS_URLS: ${{ steps.source.outputs.brand_oss_urls }}
+          BRAND_FIXED_INVITE_CODE: ${{ steps.source.outputs.brand_fixed_invite_code }}
+        run: python -I scripts/ci_delivery.py apply
 
       - name: Install dependencies
         run: flutter pub get --enforce-lockfile
@@ -399,8 +362,8 @@ jobs:
         id: build_exe
         shell: bash
         env:
-          APP_NAME: ${{ github.event.inputs.brand_app_name }}
-          DISPLAY_NAME: ${{ github.event.inputs.brand_display_name }}
+          APP_NAME: ${{ steps.source.outputs.brand_app_name }}
+          DISPLAY_NAME: ${{ steps.source.outputs.brand_display_name }}
         run: |
           VERSION=$(grep '^version:' pubspec.yaml | awk '{print $2}' | cut -d'+' -f1 | tr -d '\r')
           FILE_NAME="${APP_NAME}-windows-setup.exe"
@@ -419,25 +382,19 @@ jobs:
           if ($setup.ExitCode -ne 0) { throw "Installer failed: $($setup.ExitCode)" }
           python scripts/concord/windows.py --check-installed
 
-      - name: Upload EXE artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: concord-${{ steps.source.outputs.sha }}-windows-exe-build
-          overwrite: true
-          path: ${{ steps.build_exe.outputs.file_name }}
-          if-no-files-found: error
+      - name: Upload privately
+        env:
+          PACKAGE_FILE: ${{ steps.build_exe.outputs.file_name }}
+        run: python -I scripts/ci_delivery.py windows-exe
 
   build-android:
     needs: resolve-client
     if: ${{ github.event.inputs.platform == 'all' || contains(format(',{0},', github.event.inputs.platform), ',android,') }}
     runs-on: ubuntu-latest
     timeout-minutes: 180
-    outputs:
-      file_name: ${{ steps.build.outputs.file_name }}
-      file_size: ${{ steps.build.outputs.file_size }}
     steps:
       - name: Free Disk Space
-        uses: jlumbroso/free-disk-space@main
+        uses: jlumbroso/free-disk-space@cf1e78c50ca91e757bab3edc229027eebfc07871 # main
         with:
           tool-cache: false
           android: false
@@ -447,22 +404,23 @@ jobs:
           docker-images: true
           swap-storage: true
 
-      - name: Read source revision
-        uses: actions/download-artifact@v4
+      - name: Checkout trusted delivery helper
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
-          name: concord-source
-          path: ${{ runner.temp }}/source
-          github-token: ${{ github.token }}
-          run-id: ${{ github.run_id }}
+          repository: PangHu-Code/client
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          ref: ${{ github.ref }}
+          persist-credentials: false
+          path: bootstrap
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/ci_delivery.py
+            /self-service-bot/wrangler.toml
       - name: Require pinned commit
-        shell: bash
         id: source
-        run: |
-          sha=$(cat "$RUNNER_TEMP/source/revision")
-          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || exit 1
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+        run: python3 -I bootstrap/scripts/ci_delivery.py config
       - name: Checkout private repo
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: PangHu-Code/client
           token: ${{ secrets.PRIVATE_REPO_TOKEN }}
@@ -478,19 +436,19 @@ jobs:
           sudo apt-get -o Acquire::Retries=3 install -y cmake ninja-build clang libclang-dev
 
       - name: Setup Go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version: '1.27.3'
           cache: false
 
       - name: Setup Java
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: 'zulu'
           java-version: '21'
 
       - name: Setup Android NDK
-        uses: nttld/setup-ndk@v1
+        uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779 # v1
         id: setup-ndk
         with:
           ndk-version: r28c
@@ -500,7 +458,7 @@ jobs:
       - name: Setup Rust
         id: setup_rust
         continue-on-error: true
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: '1.100.0'
           # boring-sys 通过格式化后的绑定识别 ARMv7 的 ErrLib 类型。
@@ -528,13 +486,13 @@ jobs:
           exit 1
 
       - name: Setup Flutter (Android)
-        uses: subosito/flutter-action@v2
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
         with:
           flutter-version: '3.44.0'
           cache: true
 
       - name: Cache Pub
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.pub-cache
           key: pub-${{ runner.os }}-${{ hashFiles('pubspec.yaml', 'pubspec.lock') }}
@@ -542,14 +500,14 @@ jobs:
             pub-${{ runner.os }}-
 
       - name: Cache Gradle
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
-            ~/.gradle/caches
+            ~/.gradle/caches/modules-2
             ~/.gradle/wrapper
-          key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties') }}
+          key: deps-gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties') }}
           restore-keys: |
-            gradle-${{ runner.os }}-
+            deps-gradle-${{ runner.os }}-
 
       - name: Build Concord for Android
         env:
@@ -560,29 +518,29 @@ jobs:
 
       - name: Apply brand config
         env:
-          BRAND_APP_NAME: ${{ github.event.inputs.brand_app_name }}
-          BRAND_DISPLAY_NAME: ${{ github.event.inputs.brand_display_name }}
-          BRAND_PACKAGE_ID: ${{ github.event.inputs.brand_package_id }}
-          BRAND_OSS_URLS: ${{ github.event.inputs.brand_oss_urls }}
-          BRAND_FIXED_INVITE_CODE: ${{ github.event.inputs.brand_fixed_invite_code }}
-        run: dart scripts/apply_brand.dart
+          BRAND_APP_NAME: ${{ steps.source.outputs.brand_app_name }}
+          BRAND_DISPLAY_NAME: ${{ steps.source.outputs.brand_display_name }}
+          BRAND_PACKAGE_ID: ${{ steps.source.outputs.brand_package_id }}
+          BRAND_OSS_URLS: ${{ steps.source.outputs.brand_oss_urls }}
+          BRAND_FIXED_INVITE_CODE: ${{ steps.source.outputs.brand_fixed_invite_code }}
+        run: python3 -I scripts/ci_delivery.py apply
 
       - name: Setup Android signing
         id: android_signing
         env:
-          BRAND_PACKAGE_ID: ${{ github.event.inputs.brand_package_id }}
-          BRAND_APP_NAME: ${{ github.event.inputs.brand_app_name }}
-          SIGNING_SALT: ${{ secrets.WEBHOOK_SECRET || 'panghu-default-signing-salt' }}
+          BRAND_PACKAGE_ID: ${{ steps.source.outputs.brand_package_id }}
+          BRAND_APP_NAME: ${{ steps.source.outputs.brand_app_name }}
+          SIGNING_SEED: ${{ steps.source.outputs.seed }}
         run: |
           python3 - <<'PYEOF'
           import os, hmac, hashlib, base64, subprocess, tempfile
 
           pkg_id = os.environ["BRAND_PACKAGE_ID"].strip()
           app_name = os.environ["BRAND_APP_NAME"].strip()
-          salt = os.environ["SIGNING_SALT"].encode("utf-8")
-
-          # 基于 HMAC-SHA256 构造确定性字节流生成器 (DRBG)，零第三方依赖
-          seed = hmac.new(salt, f"android-keystore-v1:{pkg_id}".encode("utf-8"), hashlib.sha256).digest()
+          # 使用相同品牌派生值，不把全局签名密钥交给构建任务。
+          seed = bytes.fromhex(os.environ["SIGNING_SEED"])
+          if len(seed) != 32:
+              raise SystemExit('::error::Invalid signing seed')
 
           def drbg_bytes(n, label):
               out = bytearray()
@@ -726,7 +684,7 @@ jobs:
               ], check=True)
 
           cert_sha256 = hashlib.sha256(cert_der).hexdigest()
-          print(f"Generated deterministic keystore for {pkg_id}, Cert SHA256: {cert_sha256}")
+          print(f"Verified signing identity: {cert_sha256}")
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
               output.write(f"cert_sha256={cert_sha256}\n")
           PYEOF
@@ -745,13 +703,13 @@ jobs:
           GRADLE_OPTS: "-Dorg.gradle.daemon=false -Dorg.gradle.workers.max=2 -Dorg.gradle.jvmargs=-Xmx4g"
         run: |
           flutter build apk --release --no-pub --dart-define=APP_ENV=stable
-          # 旧 client_ref 可能忽略分包配置，或给分包加上 versionCode 偏移。签名前直接拒绝。
+          # 旧提交 可能忽略分包配置，或给分包加上 versionCode 偏移。签名前直接拒绝。
           python3 - <<'PY'
           import json, pathlib
           metadata = pathlib.Path('build/app/outputs/apk/release/output-metadata.json')
           outputs = json.loads(metadata.read_text())['elements']
           if len(outputs) != 2 or len({(o['versionCode'], o['versionName']) for o in outputs}) != 1:
-              raise SystemExit('::error::当前 client_ref 未生成同版本号的 ARM64 主包和通用包，请同步 Android 分包配置。')
+              raise SystemExit('::error::当前提交 未生成同版本号的 ARM64 主包和通用包，请同步 Android 分包配置。')
           PY
 
       - name: Sign and verify APK
@@ -782,7 +740,7 @@ jobs:
               exit 1
             fi
             echo "Signing and verifying $name.apk"
-            # 使用本次生成的同一品牌证书补齐签名，兼容旧 client_ref 的 Gradle 配置。
+            # 使用本次生成的同一品牌证书补齐签名，兼容旧提交 的 Gradle 配置。
             "$APKSIGNER" sign \
               --ks android/app/keystore.jks --ks-type PKCS12 \
               --ks-key-alias release \
@@ -811,13 +769,13 @@ jobs:
 
       - name: Check signed Concord libraries
         env:
-          BRAND_PACKAGE_ID: ${{ github.event.inputs.brand_package_id }}
+          BRAND_PACKAGE_ID: ${{ steps.source.outputs.brand_package_id }}
         run: python3 scripts/concord/android.py --check-apks
 
       - name: Rename APK and get info
         id: build
         env:
-          DISPLAY_NAME: ${{ github.event.inputs.brand_display_name }}
+          DISPLAY_NAME: ${{ steps.source.outputs.brand_display_name }}
         run: |
           python3 - <<'PY'
           import os, pathlib, zipfile
@@ -846,127 +804,27 @@ jobs:
               print(f'file_size={main.stat().st_size}', file=out)
           PY
 
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: concord-${{ steps.source.outputs.sha }}-android-build
-          overwrite: true
-          path: build/android-dist/*.apk
-          if-no-files-found: error
+      - name: Upload privately
+        env:
+          DISPLAY_NAME: ${{ steps.source.outputs.brand_display_name }}
+        run: python3 -I scripts/ci_delivery.py android
 
-  # 汇总并回调（仅当 Bot 触发时执行）
   callback:
     needs: [resolve-client, build-macos, build-macos-intel, build-windows, build-android]
-    permissions:
-      actions: read
-    # 即使部分平台跳过或失败也要执行回调
-    if: ${{ always() && github.event.inputs.build_id != '' && github.event.inputs.callback_url != '' }}
+    if: ${{ always() && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main') }}
     runs-on: ubuntu-latest
     steps:
-      # 同一个 run 的前几次尝试中已上传的包也能下载。补跑时不依赖旧 job 的 outputs。
-      - name: Download all artifacts
-        if: ${{ always() && !contains(needs.*.result, 'abandoned') && !contains(needs.*.result, 'cancelled') && !contains(needs.*.result, 'failure') }}
-        id: download
-        uses: actions/download-artifact@v4
-        continue-on-error: true
+      - name: Checkout trusted delivery helper
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
-          path: artifacts
-          pattern: concord-*
-          github-token: ${{ github.token }}
-          run-id: ${{ github.run_id }}
-
-      - name: Upload to R2 and callback
-        if: always()
-        shell: bash
-        env:
-          BUILD_ID: ${{ github.event.inputs.build_id }}
-          CALLBACK_URL: ${{ github.event.inputs.callback_url }}
-          WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
-          PLATFORM: ${{ github.event.inputs.platform }}
-          APP_NAME: ${{ github.event.inputs.brand_app_name }}
-          DISPLAY_NAME: ${{ github.event.inputs.brand_display_name }}
-          SOURCE_RESULT: ${{ needs.resolve-client.result }}
-          DOWNLOAD_RESULT: ${{ steps.download.outcome }}
-          MACOS_RESULT: ${{ needs.build-macos.result }}
-          MACOS_INTEL_RESULT: ${{ needs.build-macos-intel.result }}
-          WINDOWS_RESULT: ${{ needs.build-windows.result }}
-          ANDROID_RESULT: ${{ needs.build-android.result }}
-          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          R2_ENDPOINT: "https://391f65c1b011cc9d37d9687a761b9ddf.r2.cloudflarestorage.com"
-          R2_BUCKET: "flclash-builds"
-        run: |
-          set -eu -o pipefail
-          artifacts='[]'
-          error_message=''
-          check_runner=false
-          declare -a files=() keys=() targets=()
-          revision=''
-          if [[ -f artifacts/concord-source/revision ]]; then
-            revision=$(cat artifacts/concord-source/revision)
-          fi
-
-          # 先核对所有选中平台。任一任务未完成时，保留 Actions 产物，暂不上传或交付残缺的包。
-          package() {
-            local system=$1 target=$2 result=$3 folder=$4 source=$5 filename=$6
-            [[ "$PLATFORM" == all || ",$PLATFORM," == *",$system,"* ]] || return 0
-            # 重试时未重跑的依赖可能没有本轮结果，仍须在当前 run 中找到对应的完整安装包。
-            if [[ "$result" != success && !( "$GITHUB_RUN_ATTEMPT" -gt 1 && ( -z "$result" || "$result" == skipped ) ) ]]; then
-              error_message+="${target} 构建未完成 (${result})。"
-              check_runner=true
-            fi
-            targets+=("$target")
-            files+=("artifacts/concord-${revision}-${folder}-build/$source")
-            keys+=("$BUILD_ID/$folder/$filename")
-          }
-          package macos macos-arm64 "$MACOS_RESULT" macos "$APP_NAME-macos-arm64.dmg" "$DISPLAY_NAME-macOS-arm64.dmg"
-          package macos macos-amd64 "$MACOS_INTEL_RESULT" macos-intel "$APP_NAME-macos-intel.dmg" "$DISPLAY_NAME-macOS-intel.dmg"
-          package windows windows-exe "$WINDOWS_RESULT" windows-exe "$APP_NAME-windows-setup.exe" "$DISPLAY_NAME-Setup.exe"
-          package android android "$ANDROID_RESULT" android "$DISPLAY_NAME.apk" "$DISPLAY_NAME.apk"
-          package android android-universal "$ANDROID_RESULT" android "$DISPLAY_NAME-universal.apk" "$DISPLAY_NAME-universal.apk"
-
-          if [[ "$SOURCE_RESULT" != success && !( "$GITHUB_RUN_ATTEMPT" -gt 1 && ( -z "$SOURCE_RESULT" || "$SOURCE_RESULT" == skipped ) ) ]]; then
-            error_message='无法确认 Concord 源码，请检查 client_ref 和私库访问权限。'
-            check_runner=false
-          elif [[ ${#files[@]} == 0 ]]; then
-            error_message='没有选择有效的打包平台。'
-          elif [[ -z "$error_message" ]]; then
-            if [[ "$DOWNLOAD_RESULT" != success ]]; then
-              error_message='下载构建产物失败。'
-            elif [[ ! "$revision" =~ ^[0-9a-f]{40}$ ]]; then
-              error_message='构建版本标记缺失或无效。'
-            fi
-            for i in "${!files[@]}"; do
-              if [[ ! -f "${files[i]}" || ! -s "${files[i]}" ]]; then
-                error_message+="${targets[i]} 安装包缺失或为空。"
-              fi
-            done
-          fi
-
-          if [[ -z "$error_message" ]]; then
-            for i in "${!files[@]}"; do
-              if ! aws s3 cp "${files[i]}" "s3://$R2_BUCKET/${keys[i]}" --endpoint-url "$R2_ENDPOINT" --no-progress; then
-                error_message="${targets[i]} 安装包上传失败。"
-                break
-              fi
-              size=$(wc -c < "${files[i]}")
-              artifacts=$(jq -c --arg platform "${targets[i]}" --arg file_key "${keys[i]}" --argjson file_size "$size" \
-                '. + [{$platform, $file_key, $file_size}]' <<< "$artifacts")
-            done
-          fi
-
-          # Bot 等当前 run 结束后再核实机器分配记录。缺包、上传失败不能按排队失败重试。
-          payload=$(jq -cn --arg build_id "$BUILD_ID" --arg workflow_run_id "$GITHUB_RUN_ID" \
-            --argjson run_attempt "$GITHUB_RUN_ATTEMPT" --arg error_message "$error_message" \
-            --argjson check_runner "$check_runner" --argjson artifacts "$artifacts" '
-            {action: "build_complete", client_payload: ({$build_id, $workflow_run_id, $run_attempt} +
-              (if $error_message == "" then {status: "success", $artifacts}
-               else {status: "failed", $error_message, $check_runner} end))}')
-          signature=$(printf '%s' "$payload" | openssl dgst -sha256 -hmac "$WEBHOOK_SECRET" | awk '{print $NF}')
-          curl --fail-with-body --silent --show-error --connect-timeout 10 --max-time 30 --retry 3 --retry-all-errors \
-            -H 'Content-Type: application/json' -H 'X-GitHub-Event: repository_dispatch' \
-            -H "X-Hub-Signature-256: sha256=$signature" "$CALLBACK_URL" --data-binary "$payload"
-          if [[ -n "$error_message" && "$check_runner" != true ]]; then
-            echo "::error::$error_message"
-            exit 1
-          fi
+          repository: PangHu-Code/client
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          ref: ${{ github.ref }}
+          persist-credentials: false
+          path: bootstrap
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/ci_delivery.py
+            /self-service-bot/wrangler.toml
+      - name: Request reconciliation
+        run: python3 -I bootstrap/scripts/ci_delivery.py complete
