@@ -407,7 +407,7 @@ class AndroidPackageTests(unittest.TestCase):
         for filename, (_, abis) in ANDROID_APKS.items():
             with zipfile.ZipFile(self.source / filename, 'w') as archive:
                 for abi in abis:
-                    for lib in ['libapp', 'libflutter', 'libconcord', 'libcore_jni', 'libconcord_tsnet']:
+                    for lib in ['libapp', 'libflutter', 'libconcord', 'libcore_jni', 'libconcord_tsnet', 'libc++_shared']:
                         archive.writestr(f'lib/{abi}/{lib}.so', abi)
 
     def rename(self):
@@ -439,16 +439,27 @@ class AndroidPackageTests(unittest.TestCase):
         self.assertNotEqual(self.rename().returncode, 0)
         self.assertFalse(self.output.exists())
 
-    def test_missing_core_prevents_delivery(self):
-        apk = self.source / 'app-release.apk'
+    def assert_missing_library_rejected(self, filename, library):
+        apk = self.source / filename
         with zipfile.ZipFile(apk) as archive:
             files = {name: archive.read(name) for name in archive.namelist()}
-        del files['lib/armeabi-v7a/libconcord.so']
+        del files[library]
         with zipfile.ZipFile(apk, 'w') as archive:
             for name, data in files.items():
                 archive.writestr(name, data)
-        self.assertNotEqual(self.rename().returncode, 0)
+        result = self.rename()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(library, result.stderr)
         self.assertFalse(self.output.exists())
+
+    def test_missing_core_prevents_delivery(self):
+        self.assert_missing_library_rejected('app-release.apk', 'lib/armeabi-v7a/libconcord.so')
+
+    def test_arm64_requires_cxx_runtime(self):
+        self.assert_missing_library_rejected('app-arm64-v8a-release.apk', 'lib/arm64-v8a/libc++_shared.so')
+
+    def test_universal_requires_cxx_runtime_for_each_abi(self):
+        self.assert_missing_library_rejected('app-release.apk', 'lib/x86_64/libc++_shared.so')
 
     def test_arm64_alone_is_not_a_universal_apk(self):
         shutil.copy2(self.source / 'app-arm64-v8a-release.apk', self.source / 'app-release.apk')

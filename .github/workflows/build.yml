@@ -793,9 +793,12 @@ jobs:
                   files = set(archive.namelist())
               actual = {f.split('/')[1] for f in files if f.startswith('lib/') and f.endswith('.so')}
               required = {f'lib/{arch}/{lib}.so' for arch in expected
-                          for lib in ('libapp', 'libflutter', 'libconcord', 'libconcord_tsnet', 'libcore_jni')}
+                          for lib in ('libapp', 'libflutter', 'libconcord', 'libconcord_tsnet', 'libcore_jni', 'libc++_shared')}
+              missing = required - files
+              if missing:
+                  raise SystemExit(f'::error::{apk.name} 缺少原生库：{sorted(missing)}')
               legacy = any(f.endswith(('/libclash.so', '/libcore.so')) for f in files)
-              if legacy or actual != expected or not required.issubset(files):
+              if legacy or actual != expected:
                   raise SystemExit(f'::error::{apk.name} 架构不匹配或缺少原生库：{actual}，预期 {expected}')
               apk.rename(dest / f'{name}{suffix}.apk')
           main = dest / f'{name}.apk'
